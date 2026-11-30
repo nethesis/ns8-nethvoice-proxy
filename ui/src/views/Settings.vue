@@ -52,125 +52,137 @@
             v-show="!loading.getConfiguration"
             @submit.prevent="configureModule"
           >
-            <NsTextInput
-              :label="$t('settings.fqdn')"
-              v-model.trim="fqdn"
-              :placeholder="$t('settings.fqdn')"
-              :disabled="loading.configureModule"
-              :invalid-message="error.fqdn"
-              :helperText="$t('settings.fqdn_helper')"
-              ref="fqdn"
-              @input="onFqdnChange"
-            ></NsTextInput>
-            <!-- let's encrypt toggle -->
-            <NsToggle
-              value="letsEncrypt"
-              :label="core.$t('apps_lets_encrypt.request_https_certificate')"
-              v-model="isLetsEncryptEnabled"
-              :disabled="loading.configureModule"
-            >
-              <template #tooltip>
-                <div class="mg-bottom-sm">
-                  {{ core.$t("apps_lets_encrypt.lets_encrypt_tips") }}
-                </div>
-                <div class="mg-bottom-sm">
-                  <cv-link @click="goToCertificates">
-                    {{ core.$t("apps_lets_encrypt.go_to_tls_certificates") }}
-                  </cv-link>
-                </div>
-              </template>
-              <template slot="text-left">{{
-                core.$t("common.disabled")
-              }}</template>
-              <template slot="text-right">{{
-                core.$t("common.enabled")
-              }}</template>
-            </NsToggle>
-            <!-- disabling let's encrypt warning -->
-            <NsInlineNotification
-              v-if="
-                isLetsEncryptCurrentlyEnabled && !isLetsEncryptEnabled && status
-              "
-              kind="warning"
-              :title="
-                core.$t('apps_lets_encrypt.lets_encrypt_disabled_warning')
-              "
-              :description="
-                core.$t(
-                  'apps_lets_encrypt.lets_encrypt_disabled_warning_description',
-                  {
-                    node: status.node_ui_name
-                      ? status.node_ui_name
-                      : status.node,
-                  }
-                )
-              "
-              :showCloseButton="false"
-            />
-            <NsComboBox
-              :title="$t('settings.interface')"
-              :options="interfaces"
-              :auto-highlight="true"
-              :label="
-                loading.getAvailableInterfaces
-                  ? $t('common.loading')
-                  : $t('settings.interface_placeholder')
-              "
-              :disabled="
-                loading.configureModule || loading.getAvailableInterfaces
-              "
-              :invalid-message="error.iface"
-              :acceptUserInput="false"
-              v-model="iface"
-              ref="iface"
-            />
-            <!-- public address -->
-            <div class="flex flex-col">
-              <div class="flex">
-                <div class="bx--label mb-0">
-                  {{
-                    `${$t("settings.address")} (${core.$t("common.optional")})`
-                  }}
-                  <cv-interactive-tooltip
-                    alignment="start"
-                    direction="bottom"
-                    class="info relative top-0.5"
-                  >
-                    <template slot="content">
-                      {{ $t("settings.address_tooltip") }}
-                    </template>
-                  </cv-interactive-tooltip>
-                </div>
-                <cv-loading
-                  v-if="loading.resolveFqdn"
-                  small
-                  class="mg-left-sm"
+            <cv-tabs class="settings-tabs" @tab-selected="onTabSelected">
+              <cv-tab
+                :label="$t('settings.general_tab')"
+                :selected="selectedTab === 'general'"
+              >
+                <NsTextInput
+                  :label="$t('settings.fqdn')"
+                  v-model.trim="fqdn"
+                  :placeholder="$t('settings.fqdn')"
+                  :disabled="loading.configureModule"
+                  :invalid-message="error.fqdn"
+                  :helperText="$t('settings.fqdn_helper')"
+                  ref="fqdn"
+                  @input="onFqdnChange"
+                ></NsTextInput>
+                <!-- let's encrypt toggle -->
+                <NsToggle
+                  value="letsEncrypt"
+                  :label="
+                    core.$t('apps_lets_encrypt.request_https_certificate')
+                  "
+                  v-model="isLetsEncryptEnabled"
+                  :disabled="loading.configureModule"
+                >
+                  <template #tooltip>
+                    <div class="mg-bottom-sm">
+                      {{ core.$t("apps_lets_encrypt.lets_encrypt_tips") }}
+                    </div>
+                    <div class="mg-bottom-sm">
+                      <cv-link @click="goToCertificates">
+                        {{
+                          core.$t("apps_lets_encrypt.go_to_tls_certificates")
+                        }}
+                      </cv-link>
+                    </div>
+                  </template>
+                  <template slot="text-left">{{
+                    core.$t("common.disabled")
+                  }}</template>
+                  <template slot="text-right">{{
+                    core.$t("common.enabled")
+                  }}</template>
+                </NsToggle>
+                <!-- disabling let's encrypt warning -->
+                <NsInlineNotification
+                  v-if="
+                    isLetsEncryptCurrentlyEnabled &&
+                    !isLetsEncryptEnabled &&
+                    status
+                  "
+                  kind="warning"
+                  :title="
+                    core.$t('apps_lets_encrypt.lets_encrypt_disabled_warning')
+                  "
+                  :description="
+                    core.$t(
+                      'apps_lets_encrypt.lets_encrypt_disabled_warning_description',
+                      {
+                        node: status.node_ui_name
+                          ? status.node_ui_name
+                          : status.node,
+                      }
+                    )
+                  "
+                  :showCloseButton="false"
                 />
-              </div>
-              <cv-text-input
-                v-model="address"
-                :disabled="loading.configureModule"
-                :invalid-message="error.public_address"
-                :helperText="$t('settings.address_helper')"
-                ref="public_address"
-              />
-            </div>
-            <NsInlineNotification
-              v-if="addressAndInterfaceDontMatch"
-              kind="warning"
-              :title="$t('settings.address_and_iface_dont_match')"
-              :description="$t('settings.address_and_iface_dont_match_message')"
-              :showCloseButton="false"
-            />
-            <cv-accordion
-              ref="accordion"
-              class="advanced-accordion mg-bottom-md"
-            >
-              <cv-accordion-item :open="isAdvancedOpen">
-                <template slot="title">{{
-                  core.$t("common.advanced")
-                }}</template>
-                <template slot="content">
+                <NsComboBox
+                  :title="$t('settings.interface')"
+                  :options="interfaces"
+                  :auto-highlight="true"
+                  :label="
+                    loading.getAvailableInterfaces
+                      ? $t('common.loading')
+                      : $t('settings.interface_placeholder')
+                  "
+                  :disabled="
+                    loading.configureModule || loading.getAvailableInterfaces
+                  "
+                  :invalid-message="error.iface"
+                  :acceptUserInput="false"
+                  v-model="iface"
+                  ref="iface"
+                />
+                <!-- public address -->
+                <div class="flex flex-col">
+                  <div class="flex">
+                    <div class="bx--label mb-0">
+                      {{
+                        `${$t("settings.address")} (${core.$t(
+                          "common.optional"
+                        )})`
+                      }}
+                      <cv-interactive-tooltip
+                        alignment="start"
+                        direction="bottom"
+                        class="info relative top-0.5"
+                      >
+                        <template slot="content">
+                          {{ $t("settings.address_tooltip") }}
+                        </template>
+                      </cv-interactive-tooltip>
+                    </div>
+                    <cv-loading
+                      v-if="loading.resolveFqdn"
+                      small
+                      class="mg-left-sm"
+                    />
+                  </div>
+                  <cv-text-input
+                    v-model="address"
+                    :disabled="loading.configureModule"
+                    :invalid-message="error.public_address"
+                    :helperText="$t('settings.address_helper')"
+                    ref="public_address"
+                  />
+                </div>
+                <NsInlineNotification
+                  v-if="addressAndInterfaceDontMatch"
+                  kind="warning"
+                  :title="$t('settings.address_and_iface_dont_match')"
+                  :description="
+                    $t('settings.address_and_iface_dont_match_message')
+                  "
+                  :showCloseButton="false"
+                />
+              </cv-tab>
+              <cv-tab
+                :label="core.$t('common.advanced')"
+                :selected="selectedTab === 'advanced'"
+              >
+                <div class="advanced-content">
                   <NsTextInput
                     v-model="sipPort"
                     :label="$t('settings.sip_port')"
@@ -205,6 +217,36 @@
                       {{ $t("settings.sips_port_tooltip") }}
                     </template>
                   </NsTextInput>
+                  <!-- local networks -->
+                  <div>
+                    <div class="bx--label">
+                      {{ $t("settings.local_networks") }}
+                      <cv-interactive-tooltip
+                        alignment="start"
+                        direction="bottom"
+                        class="info relative top-0.5"
+                      >
+                        <template slot="content">
+                          {{ $t("settings.local_networks_tooltip") }}
+                        </template>
+                      </cv-interactive-tooltip>
+                    </div>
+                  </div>
+                  <cv-text-area
+                    v-model="localNetworks"
+                    :aria-label="$t('settings.local_networks')"
+                    :placeholder="$t('settings.local_networks_placeholder')"
+                    :helper-text="
+                      isBehindNat
+                        ? $t('settings.local_networks_helper')
+                        : $t('settings.local_networks_disabled_helper')
+                    "
+                    :invalid-message="error.local_networks"
+                    :disabled="loading.configureModule || !isBehindNat"
+                    :rows="4"
+                    ref="local_networks"
+                    class="local-networks"
+                  />
                   <!-- proxy bypass -->
                   <div class="bypass-section">
                     <!-- the label is inline: keep it on its own line -->
@@ -314,9 +356,9 @@
                       class="mg-top-md"
                     />
                   </div>
-                </template>
-              </cv-accordion-item>
-            </cv-accordion>
+                </div>
+              </cv-tab>
+            </cv-tabs>
             <NsInlineNotification
               v-if="validationErrorDetails.length"
               kind="error"
@@ -455,7 +497,9 @@ export default {
       // the last save changed the list
       isBypassChangeApplied: false,
       sipProviders: [],
-      isAdvancedOpen: false,
+      selectedTab: "general",
+      // local networks, one per line
+      localNetworks: "",
       fqdnTimeout: 0,
       isLetsEncryptEnabled: false,
       isLetsEncryptCurrentlyEnabled: false,
@@ -484,6 +528,7 @@ export default {
         iface: "",
         sip_port: "",
         sips_port: "",
+        local_networks: "",
         bypass_sources: "",
         listInstances: "",
         getStatus: "",
@@ -495,6 +540,15 @@ export default {
     ...mapState(["instanceName", "core", "appName"]),
     addressAndInterfaceDontMatch() {
       return this.address && this.iface && this.address !== this.iface;
+    },
+    // with a public address the proxy is behind NAT: local networks apply
+    isBehindNat() {
+      return !!this.address && this.address !== this.iface;
+    },
+    localNetworksList() {
+      return this.localNetworks
+        .split(/[\s,]+/)
+        .filter((network) => network !== "");
     },
     // the complete rows of the form differ from the saved list
     isBypassChanged() {
@@ -595,6 +649,7 @@ export default {
       this.isAlertsEnabledSaved = this.isAlertsEnabled;
       this.sipPort = String(config.sip_port || 5060);
       this.sipsPort = String(config.sips_port || 5061);
+      this.localNetworks = (config.local_networks || []).join("\n");
       this.bypassSources = (config.bypass_sources || []).map((source) =>
         this.newBypassSource(source.address, source.module_id)
       );
@@ -680,10 +735,30 @@ export default {
 
         if (portError) {
           this.error[field] = portError;
-          this.isAdvancedOpen = true;
+          this.selectedTab = "advanced";
 
           if (isValidationOk) {
             this.focusElement(field);
+            isValidationOk = false;
+          }
+        }
+      }
+
+      // Local networks: IPv4 networks in CIDR format, used behind NAT only
+      if (this.isBehindNat) {
+        const invalidNetwork = this.localNetworksList.find(
+          (network) => !this.isIpv4Network(network)
+        );
+
+        if (invalidNetwork) {
+          this.error.local_networks = this.$t(
+            "settings.local_network_invalid",
+            { network: invalidNetwork }
+          );
+          this.selectedTab = "advanced";
+
+          if (isValidationOk) {
+            this.focusElement("local_networks");
             isValidationOk = false;
           }
         }
@@ -711,7 +786,7 @@ export default {
         }
 
         if (source.error.address || source.error.moduleId) {
-          this.isAdvancedOpen = true;
+          this.selectedTab = "advanced";
 
           if (isValidationOk) {
             if (source.error.address) {
@@ -804,6 +879,26 @@ export default {
     listInstancesCompleted(taskContext, taskResult) {
       this.sipProviders = taskResult.output || [];
       this.loading.listInstances = false;
+    },
+    onTabSelected(index) {
+      this.selectedTab = index === 1 ? "advanced" : "general";
+    },
+    // a.b.c.d/prefix with no bits set after the prefix, as the server asks
+    isIpv4Network(network) {
+      const match =
+        /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(network);
+
+      if (!match) {
+        return false;
+      }
+      const octets = match.slice(1, 5).map(Number);
+      const prefix = Number(match[5]);
+
+      if (octets.some((octet) => octet > 255) || prefix > 32) {
+        return false;
+      }
+      const value = octets.reduce((sum, octet) => sum * 256 + octet, 0);
+      return value % 2 ** (32 - prefix) === 0;
     },
     getValidationErrorField(validationError) {
       // error field could be "parameters.fieldName", let's take "fieldName" only
@@ -932,7 +1027,7 @@ export default {
           this.error.bypass_sources = this.$t(
             "settings." + validationError.error
           );
-          this.isAdvancedOpen = true;
+          this.selectedTab = "advanced";
         } else {
           let field = this.getValidationErrorField(validationError);
 
@@ -940,8 +1035,12 @@ export default {
             // set i18n error message
             this.error[field] = this.$t("settings." + validationError.error);
 
-            if (field === "sip_port" || field === "sips_port") {
-              this.isAdvancedOpen = true;
+            if (
+              field === "sip_port" ||
+              field === "sips_port" ||
+              field === "local_networks"
+            ) {
+              this.selectedTab = "advanced";
             }
           }
         }
@@ -957,19 +1056,6 @@ export default {
       this.error.configureModule = "";
       const taskAction = "configure-module";
       const eventId = this.getUuid();
-      let currentConfig = this.config;
-
-      if (this.address && this.address !== this.iface) {
-        try {
-          currentConfig = await this.fetchCurrentConfiguration();
-        } catch (error) {
-          console.warn(
-            "error fetching current configuration, using cached configuration",
-            error
-          );
-        }
-      }
-
       // register to task error
       this.core.$root.$once(
         `${taskAction}-aborted-${eventId}`,
@@ -1006,13 +1092,7 @@ export default {
       // check if public_address exists and is different from local ip address
       if (this.address && this.address !== this.iface) {
         dataPayload.addresses.public_address = this.address;
-        const localNetworks =
-          currentConfig && Array.isArray(currentConfig.local_networks)
-            ? [...currentConfig.local_networks]
-            : [];
-        if (localNetworks.length) {
-          dataPayload.local_networks = localNetworks;
-        }
+        dataPayload.local_networks = this.localNetworksList;
       }
 
       const res = await to(
@@ -1097,35 +1177,6 @@ export default {
       this.status = taskResult.output;
       this.loading.getStatus = false;
     },
-    async fetchCurrentConfiguration() {
-      const taskAction = "get-configuration";
-      const eventId = this.getUuid();
-      const abortedEvent = `${taskAction}-aborted-${eventId}`;
-      const completedEvent = `${taskAction}-completed-${eventId}`;
-
-      return new Promise((resolve, reject) => {
-        const cleanup = () => {
-          this.core.$root.$off(abortedEvent, onAborted);
-          this.core.$root.$off(completedEvent, onCompleted);
-        };
-        const onAborted = (taskResult) => {
-          cleanup();
-          reject(taskResult);
-        };
-        const onCompleted = (taskContext, taskResult) => {
-          cleanup();
-          resolve(taskResult.output);
-        };
-
-        this.core.$root.$once(abortedEvent, onAborted);
-        this.core.$root.$once(completedEvent, onCompleted);
-
-        this.createGetConfigurationTask(eventId).catch((err) => {
-          cleanup();
-          reject(err);
-        });
-      });
-    },
     async setAlerts() {
       this.loading.setAlerts = true;
       this.error.setAlerts = "";
@@ -1200,9 +1251,23 @@ export default {
 <style scoped lang="scss">
 @import "../styles/carbon-utils";
 
+.settings-tabs {
+  margin-bottom: $spacing-05;
+}
+
+.settings-tabs ::v-deep .bx--tabs__nav,
+.settings-tabs ::v-deep .bx--tabs-trigger {
+  background: transparent;
+}
+
 // same width as the other form fields
-.advanced-accordion {
+.advanced-content {
   max-width: 38rem;
+}
+
+// the label with the tooltip is above the field
+.local-networks ::v-deep label {
+  display: none;
 }
 
 .bypass-section {

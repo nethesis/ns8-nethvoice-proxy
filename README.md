@@ -116,6 +116,9 @@ Example:
         "local_networks": ["192.168.1.0/24", "10.0.0.0/8"]}'
 
 The `local_networks` field accepts an array of CIDR-notation IPv4 subnets.
+In the UI it is the *Local networks* field of the *Advanced* tab of the
+settings, one network per line; the field is enabled when a public address
+is set.
 Port-forwarding rules are applied and removed automatically when the
 configuration is updated or the module is destroyed.
 
@@ -124,7 +127,8 @@ configuration is updated or the module is destroyed.
 Some local gateways and trunks do not work through the proxy. The optional
 `bypass_sources` parameter of `configure-module` sends their SIP traffic
 straight to a NethVoice instance running on the same node as the proxy.
-In the UI it is the *Proxy bypass* list of the advanced settings.
+In the UI it is the *Proxy bypass* list of the *Advanced* tab of the
+settings.
 
 Each item has the IPv4 address of the device and the NethVoice instance
 that receives its traffic:
