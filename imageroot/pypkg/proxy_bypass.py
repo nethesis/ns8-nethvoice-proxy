@@ -209,8 +209,12 @@ def validate_sources(sources, instance_ports, saved_sources=()):
     for source in sources:
         address = source["address"]
         try:
-            ipaddress.IPv4Address(address)
+            ip = ipaddress.IPv4Address(address)
         except ValueError:
+            errors.append((address, "bypass_source_address_not_valid"))
+            continue
+        # Addresses a device cannot send traffic from
+        if ip.is_unspecified or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip in ipaddress.IPv4Network("0.0.0.0/8"):
             errors.append((address, "bypass_source_address_not_valid"))
             continue
         if address in seen:

@@ -233,19 +233,26 @@
                     </div>
                   </div>
                   <cv-text-area
+                    v-if="isBehindNat"
                     v-model="localNetworks"
                     :aria-label="$t('settings.local_networks')"
                     :placeholder="$t('settings.local_networks_placeholder')"
-                    :helper-text="
-                      isBehindNat
-                        ? $t('settings.local_networks_helper')
-                        : $t('settings.local_networks_disabled_helper')
-                    "
+                    :helper-text="$t('settings.local_networks_helper')"
                     :invalid-message="error.local_networks"
-                    :disabled="loading.configureModule || !isBehindNat"
+                    :disabled="loading.configureModule"
                     :rows="4"
                     ref="local_networks"
                     class="local-networks"
+                  />
+                  <!-- without a public address the module ignores them -->
+                  <NsInlineNotification
+                    v-else
+                    kind="info"
+                    :title="$t('settings.local_networks_not_used')"
+                    :description="
+                      $t('settings.local_networks_not_used_description')
+                    "
+                    :showCloseButton="false"
                   />
                   <!-- proxy bypass -->
                   <div class="bypass-section">
@@ -774,7 +781,10 @@ export default {
 
         if (!source.address) {
           source.error.address = this.$t("common.required");
-        } else if (!ipv4.test(source.address)) {
+        } else if (
+          !ipv4.test(source.address) ||
+          !this.isDeviceAddress(source.address)
+        ) {
           source.error.address = this.$t("settings.bypass_address_invalid");
         } else if (seenAddresses.includes(source.address)) {
           source.error.address = this.$t("settings.bypass_source_duplicated");
@@ -894,11 +904,22 @@ export default {
       const octets = match.slice(1, 5).map(Number);
       const prefix = Number(match[5]);
 
-      if (octets.some((octet) => octet > 255) || prefix > 32) {
+      // prefix 0 would treat every device as local
+      if (octets.some((octet) => octet > 255) || prefix < 1 || prefix > 32) {
         return false;
       }
       const value = octets.reduce((sum, octet) => sum * 256 + octet, 0);
       return value % 2 ** (32 - prefix) === 0;
+    },
+    // not 0.x, loopback, link-local, multicast or reserved, as the server asks
+    isDeviceAddress(address) {
+      const [first, second] = address.split(".").map(Number);
+      return (
+        first !== 0 &&
+        first !== 127 &&
+        first < 224 &&
+        !(first === 169 && second === 254)
+      );
     },
     getValidationErrorField(validationError) {
       // error field could be "parameters.fieldName", let's take "fieldName" only

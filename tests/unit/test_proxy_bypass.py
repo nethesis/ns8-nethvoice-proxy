@@ -286,6 +286,22 @@ class ReconcileTest(unittest.TestCase):
         self.assertEqual(events, ["configure", "event"])
 
 
+class DeviceAddressTest(unittest.TestCase):
+    def test_addresses_a_device_cannot_have(self):
+        for address in ("0.0.0.0", "0.1.2.3", "127.0.0.1", "169.254.1.1", "224.0.0.1", "240.0.0.1", "255.255.255.255"):
+            source = {"address": address, "module_id": "nethvoice1"}
+            self.assertEqual(
+                proxy_bypass.validate_sources([source], {"nethvoice1": 20999}),
+                [(address, "bypass_source_address_not_valid")],
+                address,
+            )
+
+    def test_private_and_public_addresses(self):
+        for address in ("192.168.10.245", "10.0.0.7", "172.16.5.4", "203.0.113.9"):
+            source = {"address": address, "module_id": "nethvoice1"}
+            self.assertEqual(proxy_bypass.validate_sources([source], {"nethvoice1": 20999}), [], address)
+
+
 class RestoredSourcesTest(unittest.TestCase):
     uuid = "11111111-2222-4333-8444-555555555555"
 
