@@ -1,4 +1,4 @@
-FROM redis:8.10
+FROM redis:8.12
 
 LABEL maintainer="Giovanni Tommasini <giovanni.tommasini@evoseed.io>"
 
