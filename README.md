@@ -115,10 +115,10 @@ Example:
         "addresses": {"address": "192.168.1.1", "public_address": "1.2.3.4"},
         "local_networks": ["192.168.1.0/24", "10.0.0.0/8"]}'
 
-The `local_networks` field accepts an array of CIDR-notation IPv4 subnets.
-In the UI it is the *Local networks* field of the *Advanced* tab of the
-settings, one network per line; the field is enabled when a public address
-is set.
+The `local_networks` field accepts an array of CIDR-notation IPv4 subnets;
+an address without prefix is a single host. In the UI it is the *Local
+networks* field of the *Advanced* tab of the settings, one network per
+line; the field is shown when a public address is set.
 Port-forwarding rules are applied and removed automatically when the
 configuration is updated or the module is destroyed.
 
@@ -157,20 +157,31 @@ rules follow the changes of the SIP port and of the address of the proxy,
 and they are removed when the item is removed or the module is destroyed.
 When the instance moves its SIP port it publishes the
 `pbx-settings-changed` event, and the proxy moves both rules to the new
-port.
+port. When the instance is removed from the cluster, the `module-removed`
+event removes its items and their rules: the node gives the SIP port of
+the instance to another module. The rules of an instance that is not found
+on the node are removed in any case, and its items stay in the list until
+the next `configure-module`.
 
 The rules that are, or may be, in the firewall are recorded in the
 `bypass_rules.json` file of the module state, before and after each
 firewall change: a `configure-module` that fails halfway does not leave
 rules behind, because the next one removes them. The file is not part of
-the backup. `configure-module`, `destroy-module` and the event handler
+the backup. `configure-module`, `destroy-module` and the event handlers
 take the same lock before they read the saved list and change the
 firewall, so they never work on a list another one has just replaced.
+`destroy-module` also clears the saved list, so an event handled after it
+does not create the rules again.
 
 Every redirect with priority `-10`, the address of the proxy as
 destination and its SIP port over UDP belongs to the module: one that is
-not in the list is removed at the next firewall change. Do not create
-rules of that form by hand.
+not in the list is removed at the next firewall change. The same file
+records every address and SIP port the proxy had, and the redirects of
+that form at a former address or SIP port are removed too. Do not create
+rules of that form by hand. The update of a NethVoice instance leaves
+these rules alone; the one of NethVoice 1.8.6 and older rewrites the
+target port of the redirect, and can write it back while the proxy is
+moving or removing it.
 
 The saved list has the UUID of each NethVoice instance, and
 `get-configuration` returns it as `module_uuid` for the backup. On
