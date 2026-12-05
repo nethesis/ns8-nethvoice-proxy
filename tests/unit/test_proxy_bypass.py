@@ -3,16 +3,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
+import io
+import json
 import os
+import runpy
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "imageroot/pypkg"))
+IMAGEROOT = Path(__file__).resolve().parents[2] / "imageroot"
+sys.path.insert(0, str(IMAGEROOT / "pypkg"))
 
 import proxy_bypass  # noqa: E402
 import sip_ports  # noqa: E402
@@ -269,6 +274,73 @@ class ReconcileTest(unittest.TestCase):
         self.assertIsNone(self.follow(self.env([]), {"nethvoice1": 21500}))
         self.assert_firewall([])
 
+    def stray_redirect(self, instance_port, sip_port=5060, destination=None):
+        """The redirect the update of a NethVoice instance writes after it
+        read the old one, which was removed here in the meantime."""
+        source = dict(GATEWAY, port=instance_port)
+        self.firewall.add_rich_rules(proxy_bypass.rules([source], sip_port, destination or self.proxy)[:1])
+
+    def test_redirect_added_again_at_the_former_address_of_the_proxy(self):
+        self.reconcile([GATEWAY])
+        self.reconcile([GATEWAY], destination="192.168.20.1")
+        self.stray_redirect(21500)
+        moved = dict(GATEWAY, port=21500)
+        env = dict(self.env([GATEWAY]), PUBLIC_IP="192.168.20.1")
+        self.assertEqual(self.follow(env, {"nethvoice1": 21500}), [moved])
+        self.assert_firewall(proxy_bypass.rules([moved], 5060, "192.168.20.1"))
+
+    def test_redirect_added_again_at_the_former_sip_port_of_the_proxy(self):
+        self.reconcile([GATEWAY])
+        self.reconcile([GATEWAY], sip_port=5070)
+        self.stray_redirect(21500)
+        moved = dict(GATEWAY, port=21500)
+        env = dict(self.env([GATEWAY]), SIP_PORT="5070")
+        self.assertEqual(self.follow(env, {"nethvoice1": 21500}), [moved])
+        self.assert_firewall(proxy_bypass.rules([moved], 5070, self.proxy))
+
+    def test_former_address_is_remembered_after_the_list_was_cleared(self):
+        self.reconcile([GATEWAY])
+        self.reconcile([GATEWAY], destination="192.168.20.1")
+        self.reconcile([], destination="192.168.20.1")
+        self.stray_redirect(21500)
+        self.reconcile([], destination="192.168.20.1")
+        self.assert_firewall([])
+
+    def test_state_file_of_the_first_builds(self):
+        # A list of rules, without the addresses and SIP ports of the proxy
+        applied = proxy_bypass.rules([GATEWAY], 5060, self.proxy)
+        self.firewall.add_rich_rules(applied)
+        with open(os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE), "w") as fp:
+            json.dump(applied, fp)
+        self.reconcile([])
+        self.assert_firewall([])
+
+    def test_event_removes_the_rules_of_an_instance_that_is_not_on_the_node(self):
+        other = {"address": "192.168.10.246", "module_id": "nethvoice2", "port": 21000}
+        self.reconcile([GATEWAY, other])
+        # The source is kept: the rules come back if the instance does
+        self.assertIsNone(self.follow(self.env([GATEWAY, other]), {"nethvoice2": 21000}))
+        self.assert_firewall(proxy_bypass.rules([other], 5060, self.proxy))
+        self.assertIsNone(self.follow(self.env([GATEWAY, other]), {"nethvoice1": 20999, "nethvoice2": 21000}))
+        self.assert_firewall(proxy_bypass.rules([GATEWAY, other], 5060, self.proxy))
+
+    def test_removed_instance_loses_its_sources_and_rules(self):
+        other = {"address": "192.168.10.246", "module_id": "nethvoice2", "port": 21000}
+        self.reconcile([GATEWAY, other])
+        sources = proxy_bypass.remove_instance(self.env([GATEWAY, other]), "nethvoice1", {"nethvoice2": 21000}, self.firewall)
+        self.assertEqual(sources, [other])
+        self.assert_firewall(proxy_bypass.rules([other], 5060, self.proxy))
+
+    def test_removed_instance_with_the_only_source(self):
+        self.reconcile([GATEWAY])
+        self.assertEqual(proxy_bypass.remove_instance(self.env([GATEWAY]), "nethvoice1", {}, self.firewall), [])
+        self.assert_firewall([])
+
+    def test_removal_of_another_module_changes_nothing(self):
+        self.reconcile([GATEWAY])
+        self.firewall.list_rich_rules = mock.Mock(side_effect=AssertionError("firewall not needed"))
+        self.assertIsNone(proxy_bypass.remove_instance(self.env([GATEWAY]), "mail1", {"nethvoice1": 20999}, self.firewall))
+
     def test_lock_makes_the_event_wait_for_configure(self):
         events = []
         configure_lock = proxy_bypass.acquire_lock()
@@ -284,6 +356,98 @@ class ReconcileTest(unittest.TestCase):
         configure_lock.close()
         thread.join(5)
         self.assertEqual(events, ["configure", "event"])
+
+
+class ScriptsTest(unittest.TestCase):
+    """The steps of the actions and the event handlers, run with an agent
+    module that keeps the environment file and the firewall in memory."""
+
+    proxy = "192.168.10.1"
+
+    def setUp(self):
+        self.state_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.state_dir.cleanup)
+        self.firewall = FakeFirewall()
+        self.instances = {"nethvoice1": 20999}
+        # The environment file of the module
+        self.envfile = {
+            "MODULE_ID": "nethvoice-proxy1",
+            "NODE_ID": "1",
+            "PUBLIC_IP": self.proxy,
+            "BYPASS_SOURCES": proxy_bypass.format_sources([GATEWAY]),
+        }
+        agent = types.ModuleType("agent")
+        agent.SD_INFO = agent.SD_NOTICE = ""
+        agent.list_rich_rules = self.firewall.list_rich_rules
+        agent.add_rich_rules = self.firewall.add_rich_rules
+        agent.remove_rich_rules = self.firewall.remove_rich_rules
+        agent.read_envfile = lambda _: dict(self.envfile)
+        agent.set_env = self.envfile.__setitem__
+        agent.unset_env = lambda name: self.envfile.pop(name, None)
+        agent.assert_exp = self.assertTrue
+        agent.remove_public_service = lambda _: True
+        agent.redis_connect = lambda **_: None
+        agent.list_service_providers = lambda *_: [
+            {"module_id": module_id, "port": str(port), "module_uuid": ""}
+            for module_id, port in self.instances.items()
+        ]
+        patcher = mock.patch.dict(sys.modules, {"agent": agent})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The rules of the saved source, as configure-module left them
+        with self.process():
+            proxy_bypass.reconcile([GATEWAY], 5060, self.proxy)
+
+    def process(self):
+        """The environment of a step: the agent reads the file when it
+        starts the process."""
+        return mock.patch.dict(os.environ, dict(self.envfile, AGENT_STATE_DIR=self.state_dir.name), clear=True)
+
+    def run_script(self, path, stdin=""):
+        with self.process(), mock.patch("sys.stdin", io.StringIO(stdin)), mock.patch("sys.stderr", io.StringIO()):
+            runpy.run_path(str(IMAGEROOT / path), run_name="__main__")
+
+    def pbx_event(self):
+        self.run_script("events/pbx-settings-changed/20bypass_rules")
+
+    def test_event_that_waited_for_the_uninstall_does_not_bring_the_rules_back(self):
+        self.run_script("actions/destroy-module/20firewall")
+        self.assertEqual(self.firewall.rules, [])
+        self.assertNotIn("BYPASS_SOURCES", self.envfile)
+        self.pbx_event()
+        self.assertEqual(self.firewall.rules, [])
+
+    def test_uninstall_that_failed_keeps_the_list_cleared(self):
+        self.firewall.fail_remove = True
+        with self.assertRaises(RuntimeError):
+            self.run_script("actions/destroy-module/20firewall")
+        self.assertNotIn("BYPASS_SOURCES", self.envfile)
+        # The event handler, or the action run again, removes the rules
+        self.firewall.fail_remove = False
+        self.pbx_event()
+        self.assertEqual(self.firewall.rules, [])
+
+    def test_event_moves_the_rules_and_saves_the_new_port(self):
+        self.instances["nethvoice1"] = 21500
+        self.pbx_event()
+        moved = dict(GATEWAY, port=21500)
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([moved]))
+        self.assertEqual(
+            {sip_ports.rule_key(rule) for rule in self.firewall.rules},
+            {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)},
+        )
+
+    def test_removed_instance(self):
+        del self.instances["nethvoice1"]
+        self.run_script("events/module-removed/20bypass_rules", json.dumps({"module": "nethvoice1", "node": 1}))
+        self.assertEqual(self.firewall.rules, [])
+        self.assertNotIn("BYPASS_SOURCES", self.envfile)
+
+    def test_removal_of_another_module(self):
+        rules = list(self.firewall.rules)
+        self.run_script("events/module-removed/20bypass_rules", json.dumps({"module": "mail1", "node": 1}))
+        self.assertEqual(self.firewall.rules, rules)
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
 
 
 class DeviceAddressTest(unittest.TestCase):

@@ -22,10 +22,11 @@ import sip_ports
 # even when the source address belongs to a local network.
 RULE_PRIORITY = -10
 
-# Rich rules of the proxy bypass that are, or may be, in the firewall. The
-# file is written before the firewall changes and again after them, so the
-# rules of a failed change are still known and removed by the next one. It is
-# not part of the backup: the rules belong to the node.
+# Rich rules of the proxy bypass that are, or may be, in the firewall, and the
+# addresses and SIP ports of the proxy they were created for. The file is
+# written before the firewall changes and again after them, so the rules of a
+# failed change are still known and removed by the next one. It is not part
+# of the backup: the rules belong to the node.
 APPLIED_RULES_FILE = "bypass_rules.json"
 LOCK_FILE = "bypass_rules.lock"
 
@@ -103,35 +104,37 @@ def _redirect_key(rule):
     return frozenset(token for token in key if not token.startswith("to-port="))
 
 
-def _is_managed_redirect(rule, sip_port, destination):
+def _is_managed_redirect(rule, endpoints):
     """Tell if a rule listed by the firewall has the form of the redirect of
-    a bypass source: priority, address of the proxy as destination and SIP
-    port of the proxy over UDP."""
-    if not destination or "forward-port" not in rule:
+    a bypass source: priority, SIP traffic over UDP, and one of endpoints as
+    destination. endpoints are the (address, SIP port) pairs the proxy
+    listens, or listened, on."""
+    if "forward-port" not in rule:
         return False
     fields = dict(re.findall(r'(priority|destination address|port|protocol)="?([^" ]+)"?', rule.split("to-port")[0]))
     return (
         fields.get("priority") == str(RULE_PRIORITY)
-        and fields.get("destination address") == destination
-        and fields.get("port") == str(sip_port)
         and fields.get("protocol") == "udp"
+        and (fields.get("destination address"), fields.get("port")) in {(address, str(port)) for address, port in endpoints}
     )
 
 
-def stale_rules(applied_rules, new_rules, firewall_rules, sip_port=None, destination=""):
+def stale_rules(applied_rules, new_rules, firewall_rules, endpoints=()):
     """Return the rules to remove from the firewall: the applied ones that
     are not part of the new ones. The update of a NethVoice instance that
     moves its SIP port rewrites the target port of the redirect rules, so a
     redirect is searched in the firewall whatever its target port is.
 
-    That update can also add its rewritten redirect after the source was
-    removed here, when the two run at the same time. So every redirect of
-    the firewall that has the form of the ones created here, and is not one
-    of the new rules, is removed too."""
+    That update can also add its rewritten redirect after the rule was
+    removed here, when the two run at the same time: the source was removed
+    from the list, or the proxy moved to another address or SIP port. So
+    every redirect of the firewall that has the form of the ones created
+    here for one of endpoints, and is not one of the new rules, is removed
+    too."""
     new_keys = {sip_ports.rule_key(rule) for rule in new_rules}
     stale = [
         listed for listed in firewall_rules
-        if sip_ports.rule_key(listed) not in new_keys and _is_managed_redirect(listed, sip_port, destination)
+        if sip_ports.rule_key(listed) not in new_keys and _is_managed_redirect(listed, endpoints)
     ]
     for rule in applied_rules:
         if sip_ports.rule_key(rule) in new_keys:
@@ -152,20 +155,26 @@ def _applied_rules_path():
 
 
 def read_applied_rules():
-    """Return the rules recorded by the last firewall change. Without the
-    file, they are the rules of the saved sources as the first builds of the
-    proxy bypass created them, with no destination address."""
+    """Return (rules, endpoints) as recorded by the last firewall change:
+    the rules that are, or may be, in the firewall, and the [address, SIP
+    port] pairs of the proxy they were created for. Without the file, the
+    rules are the ones of the saved sources as the first builds of the proxy
+    bypass created them, with no destination address."""
     try:
         with open(_applied_rules_path()) as fp:
-            return json.load(fp)
+            state = json.load(fp)
     except FileNotFoundError:
-        return rules(parse_sources(os.environ.get("BYPASS_SOURCES")), sip_ports.get_ports()[0])
+        return rules(parse_sources(os.environ.get("BYPASS_SOURCES")), sip_ports.get_ports()[0]), []
+    # The first builds wrote only the list of rules
+    if isinstance(state, list):
+        return state, []
+    return state["rules"], state["endpoints"]
 
 
-def write_applied_rules(applied_rules):
+def write_applied_rules(applied_rules, endpoints):
     path = _applied_rules_path()
     with open(path + ".tmp", "w") as fp:
-        json.dump(applied_rules, fp)
+        json.dump({"rules": applied_rules, "endpoints": endpoints}, fp)
     os.replace(path + ".tmp", path)
 
 
@@ -175,16 +184,20 @@ def reconcile(sources, sip_port, destination, firewall=None):
     if firewall is None:
         import agent as firewall
 
-    applied_rules = read_applied_rules()
+    applied_rules, endpoints = read_applied_rules()
     new_rules = rules(sources, sip_port, destination)
     # A module that never had a bypass source has nothing to look for
     if not applied_rules and not new_rules and not os.path.exists(_applied_rules_path()):
         return
+    # The address and the SIP port of the proxy are never forgotten: a
+    # redirect can come back at a former one, see stale_rules
+    if destination and [destination, sip_port] not in endpoints:
+        endpoints = endpoints + [[destination, sip_port]]
     # Record the new rules before adding them: if this change fails halfway
     # the next one still knows what to remove
-    write_applied_rules(applied_rules + [rule for rule in new_rules if rule not in applied_rules])
+    write_applied_rules(applied_rules + [rule for rule in new_rules if rule not in applied_rules], endpoints)
 
-    stale = stale_rules(applied_rules, new_rules, firewall.list_rich_rules(raise_on_error=True), sip_port, destination)
+    stale = stale_rules(applied_rules, new_rules, firewall.list_rich_rules(raise_on_error=True), endpoints)
     if stale and not firewall.remove_rich_rules(stale):
         raise RuntimeError("Failed to remove the proxy bypass rules")
     if new_rules and not firewall.add_rich_rules(new_rules):
@@ -195,7 +208,7 @@ def reconcile(sources, sip_port, destination, firewall=None):
         raise RuntimeError("Some proxy bypass rules were not removed")
     if not all(sip_ports.rule_key(rule) in current for rule in new_rules):
         raise RuntimeError("Some proxy bypass rules were not added")
-    write_applied_rules(new_rules)
+    write_applied_rules(new_rules, endpoints)
 
 
 def validate_sources(sources, instance_ports, saved_sources=()):
@@ -262,9 +275,13 @@ def restored_sources(sources, instance_uuids):
 def follow_instance_ports(env, instance_ports, firewall=None):
     """Move the rules of the saved sources to the current SIP port of their
     NethVoice instance. env is the environment read while holding the lock.
-    Return the sources to save, or None when they did not change. The source
-    of an instance that is not on the node keeps its port: it is dropped by
-    the next configure-module."""
+    Return the sources to save, or None when they did not change.
+
+    The rules of an instance that is not on the node are removed: the node
+    gives its SIP port to another module. Its source stays in the saved
+    list with the port it had, until remove_instance or the next
+    configure-module drops it: if the instance is found again, the next
+    call creates its rules again."""
     saved_sources = parse_sources(env.get("BYPASS_SOURCES"))
     if not saved_sources and not os.path.exists(_applied_rules_path()):
         return None
@@ -272,8 +289,21 @@ def follow_instance_ports(env, instance_ports, firewall=None):
         dict(source, port=instance_ports.get(source["module_id"], source["port"]))
         for source in saved_sources
     ]
-    reconcile(sources, sip_ports.get_ports(env)[0], listen_address(env), firewall)
+    on_the_node = [source for source in sources if source["module_id"] in instance_ports]
+    reconcile(on_the_node, sip_ports.get_ports(env)[0], listen_address(env), firewall)
     return None if sources == saved_sources else sources
+
+
+def remove_instance(env, module_id, instance_ports, firewall=None):
+    """Remove the sources of a NethVoice instance that was removed from the
+    cluster, with their rules. env is the environment read while holding the
+    lock. Return the sources to save, or None when the instance had none."""
+    saved_sources = parse_sources(env.get("BYPASS_SOURCES"))
+    sources = [source for source in saved_sources if source["module_id"] != module_id]
+    if sources == saved_sources:
+        return None
+    followed = follow_instance_ports(dict(env, BYPASS_SOURCES=format_sources(sources)), instance_ports, firewall)
+    return sources if followed is None else followed
 
 
 def local_instances():

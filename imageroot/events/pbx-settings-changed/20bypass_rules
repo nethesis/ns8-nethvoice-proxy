@@ -6,9 +6,9 @@
 #
 
 # A NethVoice instance published its settings: if its SIP port changed, move
-# the proxy bypass rules to the new port. Without it the redirect, which the
-# update of the instance rewrites, and the accept rule would use two
-# different ports until the next configure-module.
+# the proxy bypass rules to the new port. The update of the instance leaves
+# them to this handler; the one of NethVoice 1.8.6 and older rewrites the
+# redirect, but not the accept rule.
 
 import sys
 
