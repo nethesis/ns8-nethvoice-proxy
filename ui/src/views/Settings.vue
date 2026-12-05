@@ -507,6 +507,7 @@ export default {
       selectedTab: "general",
       // local networks, one per line
       localNetworks: "",
+      savedLocalNetworks: [],
       fqdnTimeout: 0,
       isLetsEncryptEnabled: false,
       isLetsEncryptCurrentlyEnabled: false,
@@ -656,7 +657,8 @@ export default {
       this.isAlertsEnabledSaved = this.isAlertsEnabled;
       this.sipPort = String(config.sip_port || 5060);
       this.sipsPort = String(config.sips_port || 5061);
-      this.localNetworks = (config.local_networks || []).join("\n");
+      this.savedLocalNetworks = config.local_networks || [];
+      this.localNetworks = this.savedLocalNetworks.join("\n");
       this.bypassSources = (config.bypass_sources || []).map((source) =>
         this.newBypassSource(source.address, source.module_id)
       );
@@ -751,10 +753,15 @@ export default {
         }
       }
 
-      // Local networks: IPv4 networks in CIDR format, used behind NAT only
+      // Local networks: IPv4 networks in CIDR format, used behind NAT only.
+      // A saved network is not checked: the server accepted it, also in a
+      // format this form does not know, and it must not block the other
+      // settings
       if (this.isBehindNat) {
         const invalidNetwork = this.localNetworksList.find(
-          (network) => !this.isIpv4Network(network)
+          (network) =>
+            !this.savedLocalNetworks.includes(network) &&
+            !this.isIpv4Network(network)
         );
 
         if (invalidNetwork) {
@@ -896,13 +903,16 @@ export default {
     // a.b.c.d/prefix with no bits set after the prefix, as the server asks
     isIpv4Network(network) {
       const match =
-        /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\/(\d{1,2})$/.exec(network);
+        /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/.exec(
+          network
+        );
 
       if (!match) {
         return false;
       }
       const octets = match.slice(1, 5).map(Number);
-      const prefix = Number(match[5]);
+      // as the server does, an address without prefix is a single host
+      const prefix = match[5] === undefined ? 32 : Number(match[5]);
 
       // prefix 0 would treat every device as local
       if (octets.some((octet) => octet > 255) || prefix < 1 || prefix > 32) {
