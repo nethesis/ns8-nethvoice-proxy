@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "sync-bypass-rules output",
+  "$id": "http://schema.nethserver.org/nethvoice-proxy/sync-bypass-rules-output.json",
+  "description": "Firewall rules of the proxy bypass, after they were moved to the current SIP port of their NethVoice instance",
+  "examples": [
+    { "endpoints": [], "sources": [] },
+    {
+      "endpoints": [{ "address": "192.168.1.1", "port": 5060 }],
+      "sources": [
+        { "address": "192.168.1.245", "module_id": "nethvoice1", "port": 20999 }
+      ]
+    }
+  ],
+  "type": "object",
+  "required": ["endpoints", "sources"],
+  "properties": {
+    "endpoints": {
+      "description": "Addresses and SIP ports the proxy listens, or listened, on. A redirect to one of them over UDP, with priority -10, belongs to the proxy",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["address", "port"],
+        "properties": {
+          "address": { "type": "string" },
+          "port": { "type": "integer" }
+        }
+      }
+    },
+    "sources": {
+      "description": "Items of the proxy bypass list that have rules in the firewall, with the SIP port of the NethVoice instance the rules point to",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["address", "module_id", "port"],
+        "properties": {
+          "address": { "type": "string" },
+          "module_id": { "type": "string" },
+          "port": { "type": "integer" }
+        }
+      }
+    }
+  }
+}
