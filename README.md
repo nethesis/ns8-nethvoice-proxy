@@ -180,7 +180,11 @@ element, which is the only free text of a rich rule:
 
     log prefix="nethvoice-proxy1-bypass" level="debug" limit value="2/d"
 
-firewalld keeps the element in the rule, and does not log a redirect. The
+firewalld keeps the element in the rule. What it does with it depends on
+its version: firewalld 1.3 (Rocky Linux 9) does not log a redirect, while
+firewalld 2.3 (Debian 13) writes a line in the kernel log for a packet
+that matches the rule, at the `debug` level and with that prefix. The
+limit keeps it to a few lines at first, then two a day for each rule. The
 module removes at the next firewall change every redirect with its own
 name that is not in the list, whatever the address and the SIP port of
 the proxy are now. Any other rule is left alone, even one made by hand
