@@ -160,9 +160,10 @@ def _applied_rules_path():
 
 
 def read_applied_rules():
-    """Return (rules, unmarked) as recorded by the last firewall change: the
-    rules that are, or may be, in the firewall, and the redirects that the
-    first builds of the proxy bypass created without a mark. Without the
+    """Return (rules, unmarked, pending) as recorded by the last firewall
+    change: the rules that are, or may be, in the firewall, the redirects
+    that the first builds of the proxy bypass created without a mark, and
+    whether that change did not complete. Without the
     file, the rules are the ones of the saved sources as those builds
     created them, with no destination address."""
     try:
@@ -179,24 +180,29 @@ def read_applied_rules():
     for rule in state["rules"]:
         if _redirect_key(rule) is not None and not _is_marked(rule) and rule not in unmarked:
             unmarked.append(rule)
-    return state["rules"], unmarked
+    return state["rules"], unmarked, bool(state.get("pending"))
 
 
-def write_applied_rules(applied_rules, unmarked):
+def write_applied_rules(applied_rules, unmarked, pending=False):
     path = _applied_rules_path()
     with open(path + ".tmp", "w") as fp:
-        json.dump({"rules": applied_rules, "unmarked": unmarked}, fp)
+        json.dump({"rules": applied_rules, "unmarked": unmarked, "pending": pending}, fp)
     os.replace(path + ".tmp", path)
 
 
 def reconcile(sources, sip_port, destination, firewall=None):
     """Make the firewall match the bypass sources and raise an exception on
     failure. firewall is the agent module. The firewall is not changed when
-    it already matches: every change reloads it."""
+    it already matches: every change reloads it.
+
+    The rules are listed from the saved configuration of firewalld, and a
+    change saves the rules before it reloads firewalld. After a change that
+    did not complete, the saved rules can match while the running ones do
+    not: the next call reloads firewalld even with nothing to change."""
     if firewall is None:
         import agent as firewall
 
-    applied_rules, unmarked = read_applied_rules()
+    applied_rules, unmarked, pending = read_applied_rules()
     new_rules = rules(sources, sip_port, destination)
     # A module that never had a bypass source has nothing to look for
     if not applied_rules and not new_rules and not os.path.exists(_applied_rules_path()):
@@ -209,13 +215,17 @@ def reconcile(sources, sip_port, destination, firewall=None):
         if sip_ports.rule_key(rule) in current_keys
     ]
     missing = [rule for rule in new_rules if sip_ports.rule_key(rule) not in current_keys]
-    if stale or missing:
+    if stale or missing or pending:
         # Record the new rules before adding them: if this change fails
-        # halfway the next one still knows what to remove
-        write_applied_rules(applied_rules + [rule for rule in new_rules if rule not in applied_rules], unmarked)
+        # halfway the next one still knows what to remove, and that
+        # firewalld has to be reloaded
+        write_applied_rules(
+            applied_rules + [rule for rule in new_rules if rule not in applied_rules], unmarked, pending=True
+        )
         if stale and not firewall.remove_rich_rules(stale):
             raise RuntimeError("Failed to remove the proxy bypass rules")
-        if missing and not firewall.add_rich_rules(missing):
+        # With nothing to add or remove, adding no rule reloads firewalld
+        if (missing or not stale) and not firewall.add_rich_rules(missing):
             raise RuntimeError("Failed to add the proxy bypass rules")
         # The node actions do not report the failure of a single rule
         current_keys = {sip_ports.rule_key(rule) for rule in firewall.list_rich_rules(raise_on_error=True)}

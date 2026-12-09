@@ -110,10 +110,13 @@ class DestinationTest(unittest.TestCase):
 
 class FakeFirewall:
     """The rich rules of the node, listed with quoted values as firewalld
-    does."""
+    does. As the node actions do, a change saves the rules and then reloads
+    firewalld: rules are the saved ones, running the ones in use."""
 
     def __init__(self):
         self.rules = []
+        self.running = []
+        self.fail_reload = False
         # How many times the rules were changed: each one reloads firewalld
         self.changes = 0
         self.fail_add = False
@@ -136,6 +139,12 @@ class FakeFirewall:
         for rule in rules:
             if self.listed(rule) not in self.rules:
                 self.rules.append(self.listed(rule))
+        return self.reload()
+
+    def reload(self):
+        if self.fail_reload:
+            return False
+        self.running = list(self.rules)
         return True
 
     def remove_rich_rules(self, rules):
@@ -144,7 +153,7 @@ class FakeFirewall:
             return False
         keys = {sip_ports.rule_key(rule) for rule in rules}
         self.rules = [rule for rule in self.rules if sip_ports.rule_key(rule) not in keys]
-        return True
+        return self.reload()
 
 
 class ReconcileTest(unittest.TestCase):
@@ -204,6 +213,40 @@ class ReconcileTest(unittest.TestCase):
         self.firewall.add_rich_rules(proxy_bypass.rules([GATEWAY], 5060, self.proxy)[:1])
         self.reconcile([])
         self.assert_firewall([])
+
+    def test_reload_again_after_a_failed_reload(self):
+        self.reconcile([GATEWAY])
+        # The rules are saved, then the reload of firewalld fails: first
+        # for the removal of the old rules, then for the new ones
+        self.firewall.fail_reload = True
+        with self.assertRaises(RuntimeError):
+            self.reconcile([GATEWAY], sip_port=5070)
+        with self.assertRaises(RuntimeError):
+            self.reconcile([GATEWAY], sip_port=5070)
+        moved = [FakeFirewall.listed(rule) for rule in proxy_bypass.rules([GATEWAY], 5070, self.proxy)]
+        self.assertCountEqual(self.firewall.rules, moved)
+        self.assertNotEqual(self.firewall.running, self.firewall.rules)
+        # Still failing: the saved rules match, and it is not a success
+        with self.assertRaises(RuntimeError):
+            self.reconcile([GATEWAY], sip_port=5070)
+        self.firewall.fail_reload = False
+        self.reconcile([GATEWAY], sip_port=5070)
+        self.assertCountEqual(self.firewall.running, moved)
+        # Nothing is pending any more
+        self.firewall.changes = 0
+        self.reconcile([GATEWAY], sip_port=5070)
+        self.assertEqual(self.firewall.changes, 0)
+
+    def test_reload_again_after_a_failed_reload_of_a_removal(self):
+        self.reconcile([GATEWAY])
+        self.firewall.fail_reload = True
+        with self.assertRaises(RuntimeError):
+            self.reconcile([])
+        self.assertEqual(self.firewall.rules, [])
+        self.assertNotEqual(self.firewall.running, [])
+        self.firewall.fail_reload = False
+        self.reconcile([])
+        self.assertEqual(self.firewall.running, [])
 
     def migrate_instance_port(self, old_port, new_port):
         """What the update of NethVoice does when its SIP port moves."""
@@ -552,6 +595,25 @@ class ScriptsTest(unittest.TestCase):
         self.assertEqual(
             {sip_ports.rule_key(rule) for rule in self.firewall.rules},
             {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)},
+        )
+
+    def test_event_does_not_save_the_new_port_until_firewalld_is_reloaded(self):
+        # The instance moved its port: the new rules are saved, then the
+        # reload of firewalld fails
+        self.instances["nethvoice1"] = 21500
+        self.firewall.fail_reload = True
+        with self.assertRaises(RuntimeError):
+            self.pbx_event()
+        with self.assertRaises(RuntimeError):
+            self.pbx_event()
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
+        self.firewall.fail_reload = False
+        self.pbx_event()
+        moved = dict(GATEWAY, port=21500)
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([moved]))
+        self.assertCountEqual(
+            self.firewall.running,
+            [FakeFirewall.listed(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)],
         )
 
     def test_event_keeps_the_source_of_an_instance_it_does_not_see(self):
