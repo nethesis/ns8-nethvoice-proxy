@@ -2,33 +2,34 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "sync-bypass-rules output",
   "$id": "http://schema.nethserver.org/nethvoice-proxy/sync-bypass-rules-output.json",
-  "description": "Firewall rules of the proxy bypass, after they were moved to the current SIP port of their NethVoice instance",
+  "description": "State of the proxy bypass, after its firewall rules were moved to the current SIP port of their NethVoice instance",
   "examples": [
-    { "endpoints": [], "sources": [] },
+    { "instances": [], "sources": [] },
     {
-      "endpoints": [{ "address": "192.168.1.1", "port": 5060 }],
+      "instances": [{ "module_id": "nethvoice1", "port": 20999 }],
       "sources": [
-        { "address": "192.168.1.245", "module_id": "nethvoice1", "port": 20999 }
+        { "address": "192.168.1.245", "module_id": "nethvoice1", "port": 20999 },
+        { "address": "192.168.1.246", "module_id": "nethvoice2", "port": null }
       ]
     }
   ],
   "type": "object",
-  "required": ["endpoints", "sources"],
+  "required": ["instances", "sources"],
   "properties": {
-    "endpoints": {
-      "description": "Addresses and SIP ports the proxy listens, or listened, on. A redirect to one of them over UDP, with priority -10, belongs to the proxy",
+    "instances": {
+      "description": "NethVoice instances the proxy sees on the node, with their SIP port over UDP",
       "type": "array",
       "items": {
         "type": "object",
-        "required": ["address", "port"],
+        "required": ["module_id", "port"],
         "properties": {
-          "address": { "type": "string" },
+          "module_id": { "type": "string" },
           "port": { "type": "integer" }
         }
       }
     },
     "sources": {
-      "description": "Items of the proxy bypass list that have rules in the firewall, with the SIP port of the NethVoice instance the rules point to",
+      "description": "Items of the proxy bypass list, with the SIP port of the NethVoice instance their rules point to. The port is null when the instance is not seen on the node: the item has no rules",
       "type": "array",
       "items": {
         "type": "object",
@@ -36,7 +37,7 @@
         "properties": {
           "address": { "type": "string" },
           "module_id": { "type": "string" },
-          "port": { "type": "integer" }
+          "port": { "type": ["integer", "null"] }
         }
       }
     }

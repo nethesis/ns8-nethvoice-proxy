@@ -7,9 +7,10 @@
 
 # Move the proxy bypass rules to the current SIP port of their NethVoice
 # instance, like the handler of the pbx-settings-changed event, and tell the
-# caller what the proxy owns in the firewall. An event can be lost; a
-# NethVoice instance that moved its SIP port runs this action to know that
-# the rules followed it, and runs it again if they did not.
+# caller where they point. An event can be lost; a NethVoice instance that
+# moved its SIP port runs this action to know that the rules followed it,
+# and runs it again if they did not. The firewall is not touched when the
+# rules are already in place.
 
 import json
 import sys
@@ -29,14 +30,18 @@ else:
     print(agent.SD_INFO + "The SIP port of a NethVoice instance changed: proxy bypass rules updated", file=sys.stderr)
     agent.set_env("BYPASS_SOURCES", proxy_bypass.format_sources(sources))
 
-_, endpoints = proxy_bypass.read_applied_rules()
 json.dump({
-    # Every redirect to one of these addresses and SIP ports of the proxy,
-    # with the priority of the proxy bypass, belongs to the proxy
-    "endpoints": [{"address": address, "port": int(port)} for address, port in endpoints],
-    # The sources with rules in the firewall, and the port they point to
+    # The NethVoice instances the proxy sees on the node, with the SIP port
+    # it read for them: the caller checks that its own port was seen
+    "instances": [
+        {"module_id": module_id, "port": port}
+        for module_id, port in sorted(instance_ports.items())
+    ],
+    # Every source of the list, with the port its rules point to. The port
+    # is null when the instance is not seen on the node: the source has no
+    # rules
     "sources": [
-        {"address": source["address"], "module_id": source["module_id"], "port": source["port"]}
-        for source in sources if source["module_id"] in instance_ports
+        {"address": source["address"], "module_id": source["module_id"], "port": instance_ports.get(source["module_id"])}
+        for source in sources
     ],
 }, sys.stdout)

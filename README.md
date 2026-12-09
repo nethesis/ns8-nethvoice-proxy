@@ -175,34 +175,44 @@ firewall, so they never work on a list another one has just replaced.
 `destroy-module` also clears the saved list, so an event handled after it
 does not create the rules again.
 
-Every redirect with priority `-10`, the address of the proxy as
-destination and its SIP port over UDP belongs to the module: one that is
-not in the list is removed at the next firewall change. The same file
-records every address and SIP port the proxy had, and the redirects of
-that form at a former address or SIP port are removed too. Do not create
-rules of that form by hand.
+The redirect carries the name of the module that created it, in a `log`
+element, which is the only free text of a rich rule:
+
+    log prefix="nethvoice-proxy1-bypass" level="debug" limit value="2/d"
+
+firewalld keeps the element in the rule, and does not log a redirect. The
+module removes at the next firewall change every redirect with its own
+name that is not in the list, whatever the address and the SIP port of
+the proxy are now. Any other rule is left alone, even one made by hand
+with the same priority, destination and port. Do not create rules with
+that element by hand.
 
 The `sync-bypass-rules` action does the same work as the handler of the
-`pbx-settings-changed` event, and returns the addresses and SIP ports
-above (`endpoints`) and the items with their current port (`sources`). A
-module with the `routeadm` role can run it:
+`pbx-settings-changed` event. It returns the NethVoice instances the proxy
+sees on the node with their SIP port (`instances`), and the items of the
+list with the port their rules point to (`sources`); the port is `null`
+when the instance of the item is not seen, and the item has no rules. The
+firewall is not touched when the rules are already in place. A module with
+the `routeadm` role can run it:
 
     api-cli run module/nethvoice-proxy1/sync-bypass-rules --data '{}'
 
-The update of a NethVoice instance that moves its SIP port runs it twice.
-The first time it reads `endpoints`, to leave the redirects of the proxy
-alone when it rewrites the other ones. The second time, after it published
-the new port, it checks that the rules followed: an event can be lost, and
-a failed handler is not run again. If the check fails, the next update of
-the instance tries again; saving the proxy settings moves the rules too.
+The update of a NethVoice instance that moves its SIP port rewrites the
+redirects made by hand and leaves alone the ones with the name of a proxy.
+After it published the new port it runs the action, and checks that the
+proxy saw the new port and that the rules followed: an event can be lost,
+and a failed handler is not run again. If the check fails, the next update
+of the instance tries again; saving the proxy settings moves the rules
+too.
 
-The update of NethVoice 1.8.7 and older does not run the action: it
+The update of NethVoice 1.8.7 and older does not know the name: it
 rewrites the target port of the redirect, and can write it back while the
 proxy is moving or removing it. The proxy removes such a rule at its next
 firewall change. It cannot when it is uninstalled during that update: the
 redirect stays in the firewall, and has to be removed by hand with
-`firewall-cmd`. So do not uninstall the proxy while a NethVoice instance
-of the node is updating, unless the instance already has the step above.
+`firewall-cmd`; the name of the removed module tells which one it is. So
+do not uninstall the proxy while a NethVoice instance of the node is
+updating, unless the instance already has the step above.
 
 The saved list has the UUID of each NethVoice instance, and
 `get-configuration` returns it as `module_uuid` for the backup. On

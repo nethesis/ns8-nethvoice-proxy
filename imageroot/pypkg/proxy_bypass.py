@@ -13,7 +13,6 @@ import fcntl
 import ipaddress
 import json
 import os
-import re
 
 import sip_ports
 
@@ -22,11 +21,18 @@ import sip_ports
 # even when the source address belongs to a local network.
 RULE_PRIORITY = -10
 
-# Rich rules of the proxy bypass that are, or may be, in the firewall, and the
-# addresses and SIP ports of the proxy they were created for. The file is
-# written before the firewall changes and again after them, so the rules of a
-# failed change are still known and removed by the next one. It is not part
-# of the backup: the rules belong to the node.
+# Mark of the redirect rules, after the "log prefix" that carries the name of
+# the module. A rich rule has no field for a comment: the prefix of a log
+# element is the only free text, and it tells for good which module created
+# the rule, whatever the address and the port of the proxy become. firewalld
+# 1.3 keeps the element in the rule and creates no log for a redirect; the
+# level and the limit keep quiet a version that would create it.
+MARK_OPTIONS = "level=debug limit value=2/d"
+
+# Rich rules of the proxy bypass that are, or may be, in the firewall. The
+# file is written before the firewall changes and again after them, so the
+# rules of a failed change are still known and removed by the next one. It is
+# not part of the backup: the rules belong to the node.
 APPLIED_RULES_FILE = "bypass_rules.json"
 LOCK_FILE = "bypass_rules.lock"
 
@@ -78,19 +84,33 @@ def listen_address(env=None):
     return env.get("PRIVATE_IP") or env.get("PUBLIC_IP") or ""
 
 
-def rules(sources, sip_port, destination=""):
+def owner_mark(env=None):
+    """Return the mark of the redirect rules of this module."""
+    env = os.environ if env is None else env
+    return f'{env.get("MODULE_ID") or "nethvoice-proxy"}-bypass'
+
+
+def rules(sources, sip_port, destination="", mark=None):
     """Rich rules of the bypass sources. The first one redirects the SIP
     traffic over UDP to the NethVoice instance: it matches only destination,
     the address the proxy listens on, so the traffic the source sends to
     another address of the node is left alone. The second one opens the SIP
     port of the instance: Asterisk writes it in its Contact header, so the
     source sends there the requests that follow the first one, such as ACK
-    and BYE."""
+    and BYE.
+
+    The redirect carries the mark of this module, see MARK_OPTIONS. An empty
+    mark gives the rules as the first builds of the proxy bypass created
+    them."""
+    mark = owner_mark() if mark is None else mark
     result = []
     for source in sources:
         match = f'rule priority={RULE_PRIORITY} family=ipv4 source address={source["address"]}'
         to_proxy = f"{match} destination address={destination}" if destination else match
-        result.append(f'{to_proxy} forward-port port={sip_port} protocol=udp to-port={source["port"]}')
+        redirect = f'{to_proxy} forward-port port={sip_port} protocol=udp to-port={source["port"]}'
+        if mark:
+            redirect += f" log prefix={mark} {MARK_OPTIONS}"
+        result.append(redirect)
         result.append(f'{match} port port={source["port"]} protocol=udp accept')
     return result
 
@@ -104,64 +124,35 @@ def _redirect_key(rule):
     return frozenset(token for token in key if not token.startswith("to-port="))
 
 
-def _is_managed_redirect(rule, endpoints):
-    """Tell if a rule listed by the firewall has the form of the redirect of
-    a bypass source: priority, SIP traffic over UDP, and one of endpoints as
-    destination. endpoints are the (address, SIP port) pairs the proxy
-    listens, or listened, on."""
-    if "forward-port" not in rule:
-        return False
-    fields = dict(re.findall(r'(priority|destination address|port|protocol)="?([^" ]+)"?', rule.split("to-port")[0]))
-    return (
-        fields.get("priority") == str(RULE_PRIORITY)
-        and fields.get("protocol") == "udp"
-        and (fields.get("destination address"), fields.get("port")) in {(address, str(port)) for address, port in endpoints}
-    )
+def _is_marked(rule):
+    """Tell if a redirect rule carries the mark of a proxy."""
+    return any(token.startswith("prefix=") for token in sip_ports.rule_key(rule))
 
 
-def stale_rules(applied_rules, new_rules, firewall_rules, endpoints=()):
+def stale_rules(applied_rules, new_rules, firewall_rules, mark="", unmarked=()):
     """Return the rules to remove from the firewall: the applied ones that
-    are not part of the new ones. The update of a NethVoice instance that
-    moves its SIP port rewrites the target port of the redirect rules, so a
-    redirect is searched in the firewall whatever its target port is.
+    are not part of the new ones, and every redirect of the firewall that
+    was created here and is not one of the new rules.
 
-    That update can also add its rewritten redirect after the rule was
-    removed here, when the two run at the same time: the source was removed
-    from the list, or the proxy moved to another address or SIP port. So
-    every redirect of the firewall that has the form of the ones created
-    here for one of endpoints, and is not one of the new rules, is removed
-    too."""
+    The update of a NethVoice instance that moves its SIP port, up to
+    version 1.8.7, rewrites the target port of the redirect rules, and can
+    add its rewritten redirect after the rule was removed here. So a
+    redirect created here is searched whatever its target port is: it is a
+    redirect with mark, or one equal to one of unmarked, the redirects the
+    first builds of the proxy bypass created without a mark. Any other rule
+    is left alone, even when it looks like the ones created here."""
     new_keys = {sip_ports.rule_key(rule) for rule in new_rules}
-    stale = [
-        listed for listed in firewall_rules
-        if sip_ports.rule_key(listed) not in new_keys and _is_managed_redirect(listed, endpoints)
-    ]
-    for rule in applied_rules:
-        if sip_ports.rule_key(rule) in new_keys:
+    unmarked_keys = {_redirect_key(rule) for rule in unmarked}
+    stale = []
+    for listed in firewall_rules:
+        key = sip_ports.rule_key(listed)
+        redirect = _redirect_key(listed)
+        if key in new_keys or redirect is None:
             continue
-        stale.append(rule)
-        redirect = _redirect_key(rule)
-        if redirect is None:
-            continue
-        for listed in firewall_rules:
-            key = sip_ports.rule_key(listed)
-            if key not in new_keys and key != sip_ports.rule_key(rule) and _redirect_key(listed) == redirect:
-                stale.append(listed)
+        if (mark and f"prefix={mark}" in key) or redirect in unmarked_keys:
+            stale.append(listed)
+    stale += [rule for rule in applied_rules if sip_ports.rule_key(rule) not in new_keys]
     return list(dict.fromkeys(stale))
-
-
-def _redirect_endpoints(applied_rules):
-    """Return the [address, SIP port] pairs of the redirect rules: the
-    addresses and ports of the proxy they were created for."""
-    endpoints = []
-    for rule in applied_rules:
-        if "forward-port" not in rule:
-            continue
-        fields = dict(re.findall(r'(destination address|port)="?([^" ]+)"?', rule.split("to-port")[0]))
-        endpoint = [fields.get("destination address"), int(fields.get("port") or 0)]
-        if all(endpoint) and endpoint not in endpoints:
-            endpoints.append(endpoint)
-    return endpoints
 
 
 def _applied_rules_path():
@@ -169,61 +160,70 @@ def _applied_rules_path():
 
 
 def read_applied_rules():
-    """Return (rules, endpoints) as recorded by the last firewall change:
-    the rules that are, or may be, in the firewall, and the [address, SIP
-    port] pairs of the proxy they were created for. Without the file, the
-    rules are the ones of the saved sources as the first builds of the proxy
-    bypass created them, with no destination address."""
+    """Return (rules, unmarked) as recorded by the last firewall change: the
+    rules that are, or may be, in the firewall, and the redirects that the
+    first builds of the proxy bypass created without a mark. Without the
+    file, the rules are the ones of the saved sources as those builds
+    created them, with no destination address."""
     try:
         with open(_applied_rules_path()) as fp:
             state = json.load(fp)
     except FileNotFoundError:
-        return rules(parse_sources(os.environ.get("BYPASS_SOURCES")), sip_ports.get_ports()[0]), []
-    # The first builds wrote only the list of rules: the addresses and the
-    # ports of the proxy are the ones of its redirects
+        state = rules(parse_sources(os.environ.get("BYPASS_SOURCES")), sip_ports.get_ports()[0], mark="")
+    # The first builds wrote only the list of rules
     if isinstance(state, list):
-        return state, _redirect_endpoints(state)
-    return state["rules"], state["endpoints"]
+        state = {"rules": state}
+    unmarked = list(state.get("unmarked", []))
+    # The redirects without a mark are never forgotten: one of them can
+    # come back with another target port, see stale_rules
+    for rule in state["rules"]:
+        if _redirect_key(rule) is not None and not _is_marked(rule) and rule not in unmarked:
+            unmarked.append(rule)
+    return state["rules"], unmarked
 
 
-def write_applied_rules(applied_rules, endpoints):
+def write_applied_rules(applied_rules, unmarked):
     path = _applied_rules_path()
     with open(path + ".tmp", "w") as fp:
-        json.dump({"rules": applied_rules, "endpoints": endpoints}, fp)
+        json.dump({"rules": applied_rules, "unmarked": unmarked}, fp)
     os.replace(path + ".tmp", path)
 
 
 def reconcile(sources, sip_port, destination, firewall=None):
     """Make the firewall match the bypass sources and raise an exception on
-    failure. firewall is the agent module."""
+    failure. firewall is the agent module. The firewall is not changed when
+    it already matches: every change reloads it."""
     if firewall is None:
         import agent as firewall
 
-    applied_rules, endpoints = read_applied_rules()
+    applied_rules, unmarked = read_applied_rules()
     new_rules = rules(sources, sip_port, destination)
     # A module that never had a bypass source has nothing to look for
     if not applied_rules and not new_rules and not os.path.exists(_applied_rules_path()):
         return
-    # The address and the SIP port of the proxy are never forgotten: a
-    # redirect can come back at a former one, see stale_rules
-    if destination and [destination, sip_port] not in endpoints:
-        endpoints = endpoints + [[destination, sip_port]]
-    # Record the new rules before adding them: if this change fails halfway
-    # the next one still knows what to remove
-    write_applied_rules(applied_rules + [rule for rule in new_rules if rule not in applied_rules], endpoints)
 
-    stale = stale_rules(applied_rules, new_rules, firewall.list_rich_rules(raise_on_error=True), endpoints)
-    if stale and not firewall.remove_rich_rules(stale):
-        raise RuntimeError("Failed to remove the proxy bypass rules")
-    if new_rules and not firewall.add_rich_rules(new_rules):
-        raise RuntimeError("Failed to add the proxy bypass rules")
-    # The node actions do not report the failure of a single rule
-    current = {sip_ports.rule_key(rule) for rule in firewall.list_rich_rules(raise_on_error=True)}
-    if any(sip_ports.rule_key(rule) in current for rule in stale):
-        raise RuntimeError("Some proxy bypass rules were not removed")
-    if not all(sip_ports.rule_key(rule) in current for rule in new_rules):
-        raise RuntimeError("Some proxy bypass rules were not added")
-    write_applied_rules(new_rules, endpoints)
+    current = firewall.list_rich_rules(raise_on_error=True)
+    current_keys = {sip_ports.rule_key(rule) for rule in current}
+    stale = [
+        rule for rule in stale_rules(applied_rules, new_rules, current, owner_mark(), unmarked)
+        if sip_ports.rule_key(rule) in current_keys
+    ]
+    missing = [rule for rule in new_rules if sip_ports.rule_key(rule) not in current_keys]
+    if stale or missing:
+        # Record the new rules before adding them: if this change fails
+        # halfway the next one still knows what to remove
+        write_applied_rules(applied_rules + [rule for rule in new_rules if rule not in applied_rules], unmarked)
+        if stale and not firewall.remove_rich_rules(stale):
+            raise RuntimeError("Failed to remove the proxy bypass rules")
+        if missing and not firewall.add_rich_rules(missing):
+            raise RuntimeError("Failed to add the proxy bypass rules")
+        # The node actions do not report the failure of a single rule
+        current_keys = {sip_ports.rule_key(rule) for rule in firewall.list_rich_rules(raise_on_error=True)}
+        if any(sip_ports.rule_key(rule) in current_keys for rule in stale):
+            raise RuntimeError("Some proxy bypass rules were not removed")
+        if not all(sip_ports.rule_key(rule) in current_keys for rule in new_rules):
+            raise RuntimeError("Some proxy bypass rules were not added")
+    write_applied_rules(new_rules, unmarked)
 
 
 def validate_sources(sources, instance_ports, saved_sources=()):

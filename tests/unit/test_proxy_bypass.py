@@ -44,12 +44,14 @@ class SourcesFormatTest(unittest.TestCase):
         )
 
 
+@mock.patch.dict(os.environ, {"MODULE_ID": "nethvoice-proxy1"})
 class RulesTest(unittest.TestCase):
     def test_redirect_and_accept_for_each_source(self):
         self.assertEqual(
             proxy_bypass.rules([GATEWAY], 5060),
             [
-                "rule priority=-10 family=ipv4 source address=192.168.10.245 forward-port port=5060 protocol=udp to-port=20999",
+                "rule priority=-10 family=ipv4 source address=192.168.10.245 forward-port port=5060 protocol=udp to-port=20999"
+                " log prefix=nethvoice-proxy1-bypass level=debug limit value=2/d",
                 "rule priority=-10 family=ipv4 source address=192.168.10.245 port port=20999 protocol=udp accept",
             ],
         )
@@ -61,8 +63,25 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(proxy_bypass.rules([], 5060), [])
 
     def test_matches_the_rule_listed_by_firewalld(self):
-        listed = 'rule priority="-10" family="ipv4" source address="192.168.10.245" forward-port port="5060" protocol="udp" to-port="20999"'
+        listed = (
+            'rule priority="-10" family="ipv4" source address="192.168.10.245" forward-port port="5060" protocol="udp" '
+            'to-port="20999" log prefix="nethvoice-proxy1-bypass" level="debug" limit value="2/d"'
+        )
         self.assertEqual(sip_ports.rule_key(proxy_bypass.rules([GATEWAY], 5060)[0]), sip_ports.rule_key(listed))
+
+    def test_redirect_carries_the_mark_of_the_module(self):
+        redirect, accept = proxy_bypass.rules([GATEWAY], 5060)
+        self.assertIn("log prefix=nethvoice-proxy1-bypass ", redirect)
+        # firewalld creates a log for a rule that opens a port
+        self.assertNotIn("log", accept)
+        with mock.patch.dict(os.environ, {"MODULE_ID": "nethvoice-proxy12"}):
+            self.assertIn("log prefix=nethvoice-proxy12-bypass ", proxy_bypass.rules([GATEWAY], 5060)[0])
+
+    def test_rules_of_the_first_builds_have_no_mark(self):
+        self.assertEqual(
+            proxy_bypass.rules([GATEWAY], 5060, mark="")[0],
+            "rule priority=-10 family=ipv4 source address=192.168.10.245 forward-port port=5060 protocol=udp to-port=20999",
+        )
 
     def test_evaluated_before_the_local_networks_rules(self):
         # The rules of the local networks have no priority, so firewalld
@@ -72,13 +91,14 @@ class RulesTest(unittest.TestCase):
             self.assertNotIn("priority", rule)
 
 
+@mock.patch.dict(os.environ, {"MODULE_ID": "nethvoice-proxy1"})
 class DestinationTest(unittest.TestCase):
     def test_redirect_matches_the_address_of_the_proxy(self):
         redirect, accept = proxy_bypass.rules([GATEWAY], 5060, "192.168.10.1")
         self.assertEqual(
             redirect,
             "rule priority=-10 family=ipv4 source address=192.168.10.245 destination address=192.168.10.1 "
-            "forward-port port=5060 protocol=udp to-port=20999",
+            "forward-port port=5060 protocol=udp to-port=20999 log prefix=nethvoice-proxy1-bypass level=debug limit value=2/d",
         )
         self.assertNotIn("destination", accept)
 
@@ -94,6 +114,8 @@ class FakeFirewall:
 
     def __init__(self):
         self.rules = []
+        # How many times the rules were changed: each one reloads firewalld
+        self.changes = 0
         self.fail_add = False
         self.fail_remove = False
 
@@ -108,6 +130,7 @@ class FakeFirewall:
         return list(self.rules)
 
     def add_rich_rules(self, rules):
+        self.changes += 1
         if self.fail_add:
             return False
         for rule in rules:
@@ -116,6 +139,7 @@ class FakeFirewall:
         return True
 
     def remove_rich_rules(self, rules):
+        self.changes += 1
         if self.fail_remove:
             return False
         keys = {sip_ports.rule_key(rule) for rule in rules}
@@ -129,7 +153,9 @@ class ReconcileTest(unittest.TestCase):
     def setUp(self):
         self.state_dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.state_dir.cleanup)
-        patcher = mock.patch.dict(os.environ, {"AGENT_STATE_DIR": self.state_dir.name}, clear=True)
+        patcher = mock.patch.dict(
+            os.environ, {"AGENT_STATE_DIR": self.state_dir.name, "MODULE_ID": "nethvoice-proxy1"}, clear=True
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         self.firewall = FakeFirewall()
@@ -201,7 +227,7 @@ class ReconcileTest(unittest.TestCase):
 
     def test_rules_of_the_first_builds_are_replaced(self):
         # No file of the applied rules: they come from the saved sources
-        legacy = proxy_bypass.rules([GATEWAY], 5060)
+        legacy = proxy_bypass.rules([GATEWAY], 5060, mark="")
         self.firewall.add_rich_rules(legacy)
         with mock.patch.dict(os.environ, {"BYPASS_SOURCES": proxy_bypass.format_sources([GATEWAY])}):
             self.reconcile([GATEWAY])
@@ -231,11 +257,52 @@ class ReconcileTest(unittest.TestCase):
         by_hand = [
             'rule family="ipv4" source address="192.168.10.50" forward-port port="5060" protocol="udp" to-port="20999"',
             'rule priority="-10" family="ipv4" source address="192.168.10.51" forward-port port="5060" protocol="udp" to-port="20999"',
+            # The form of the redirects created here, without the mark
+            f'rule priority="-10" family="ipv4" source address="192.168.10.52" destination address="{self.proxy}" '
+            'forward-port port="5060" protocol="udp" to-port="20999"',
         ]
         self.firewall.rules.extend(by_hand)
         self.reconcile([GATEWAY])
         self.reconcile([])
         self.assertEqual(self.firewall.rules, by_hand)
+
+    def test_rule_at_a_former_address_of_the_proxy_is_left_alone(self):
+        # The proxy moved to another address, and the former one is used
+        # by hand to forward the SIP traffic to another host
+        self.reconcile([GATEWAY])
+        self.reconcile([GATEWAY], destination="192.168.20.1")
+        by_hand = [
+            f'rule priority="-10" family="ipv4" destination address="{self.proxy}" '
+            'forward-port port="5060" protocol="udp" to-port="5060" to-addr="192.168.10.9"',
+            f'rule priority="-10" family="ipv4" source address="192.168.10.52" destination address="{self.proxy}" '
+            'forward-port port="5060" protocol="udp" to-port="21000"',
+        ]
+        self.firewall.rules.extend(by_hand)
+        self.reconcile([GATEWAY], destination="192.168.20.1")
+        self.reconcile([], destination="192.168.20.1")
+        self.assertEqual(self.firewall.rules, by_hand)
+
+    def test_rules_of_another_proxy_are_left_alone(self):
+        with mock.patch.dict(os.environ, {"MODULE_ID": "nethvoice-proxy11"}):
+            other = [FakeFirewall.listed(rule) for rule in proxy_bypass.rules([GATEWAY], 5080, "192.168.30.1")[:1]]
+        self.firewall.rules.extend(other)
+        self.reconcile([GATEWAY])
+        self.reconcile([])
+        self.assertEqual(self.firewall.rules, other)
+
+    def test_firewall_is_not_changed_when_the_rules_are_in_place(self):
+        self.reconcile([GATEWAY])
+        self.firewall.changes = 0
+        self.reconcile([GATEWAY])
+        self.assertIsNone(self.follow(self.env([GATEWAY]), {"nethvoice1": 20999}))
+        self.assertEqual(self.firewall.changes, 0)
+
+    def test_only_the_missing_rules_are_added(self):
+        other = {"address": "192.168.10.246", "module_id": "nethvoice1", "port": 20999}
+        self.reconcile([GATEWAY])
+        self.firewall.add_rich_rules = mock.Mock(wraps=self.firewall.add_rich_rules)
+        self.reconcile([GATEWAY, other])
+        self.firewall.add_rich_rules.assert_called_once_with(proxy_bypass.rules([other], 5060, self.proxy))
 
     def test_nothing_to_do_without_any_bypass_source_ever(self):
         self.firewall.list_rich_rules = mock.Mock(side_effect=AssertionError("firewall not needed"))
@@ -307,11 +374,26 @@ class ReconcileTest(unittest.TestCase):
         self.assert_firewall([])
 
     def test_state_file_of_the_first_builds(self):
-        # A list of rules, without the addresses and SIP ports of the proxy
-        applied = proxy_bypass.rules([GATEWAY], 5060, self.proxy)
+        # A list of rules, and redirects without the mark
+        applied = proxy_bypass.rules([GATEWAY], 5060, self.proxy, mark="")
         self.firewall.add_rich_rules(applied)
         with open(os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE), "w") as fp:
             json.dump(applied, fp)
+        self.reconcile([])
+        self.assert_firewall([])
+
+    def test_state_file_of_the_builds_without_the_mark(self):
+        # The rules, and the addresses and SIP ports of the proxy
+        applied = proxy_bypass.rules([GATEWAY], 5060, self.proxy, mark="")
+        self.firewall.add_rich_rules(applied)
+        with open(os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE), "w") as fp:
+            json.dump({"rules": applied, "endpoints": [[self.proxy, 5060]]}, fp)
+        self.reconcile([GATEWAY])
+        self.assert_firewall(proxy_bypass.rules([GATEWAY], 5060, self.proxy))
+        # The update of a NethVoice instance writes the old redirect back,
+        # with its new port
+        stray = proxy_bypass.rules([dict(GATEWAY, port=21500)], 5060, self.proxy, mark="")[:1]
+        self.firewall.add_rich_rules(stray)
         self.reconcile([])
         self.assert_firewall([])
 
@@ -394,6 +476,10 @@ class ScriptsTest(unittest.TestCase):
         patcher = mock.patch.dict(sys.modules, {"agent": agent})
         patcher.start()
         self.addCleanup(patcher.stop)
+        # The assertions build the rules of this module too
+        patcher = mock.patch.dict(os.environ, {"MODULE_ID": self.envfile["MODULE_ID"]})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         # The rules of the saved source, as configure-module left them
         with self.process():
             proxy_bypass.reconcile([GATEWAY], 5060, self.proxy)
@@ -457,7 +543,7 @@ class ScriptsTest(unittest.TestCase):
     def test_sync_moves_the_rules_and_reports_them(self):
         self.instances["nethvoice1"] = 21500
         moved = dict(GATEWAY, port=21500)
-        self.assertEqual(self.sync(), {"endpoints": [{"address": self.proxy, "port": 5060}], "sources": [moved]})
+        self.assertEqual(self.sync(), {"instances": [{"module_id": "nethvoice1", "port": 21500}], "sources": [moved]})
         self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([moved]))
         self.assertEqual(
             {sip_ports.rule_key(rule) for rule in self.firewall.rules},
@@ -485,30 +571,43 @@ class ScriptsTest(unittest.TestCase):
         self.instances["nethvoice1"] = 21500
         self.assertEqual(self.sync()["sources"], [dict(GATEWAY, port=21500)])
 
-    def test_sync_reports_former_addresses_and_ports(self):
-        self.envfile.update(PUBLIC_IP="192.168.10.2", SIP_PORT="5070")
-        self.assertEqual(self.sync()["endpoints"], [
-            {"address": self.proxy, "port": 5060},
-            {"address": "192.168.10.2", "port": 5070},
-        ])
-
-    def test_sync_leaves_out_the_sources_without_rules(self):
+    def test_sync_reports_the_sources_of_an_instance_it_does_not_see(self):
+        # The instance is missing from the service discovery: its rules
+        # are removed, and the caller must know that they are not in place
         del self.instances["nethvoice1"]
-        self.assertEqual(self.sync()["sources"], [])
+        self.assertEqual(self.sync(), {"instances": [], "sources": [dict(GATEWAY, port=None)]})
         self.assertEqual(self.firewall.rules, [])
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
+
+    def test_sync_does_not_change_the_firewall_when_the_rules_are_in_place(self):
+        self.firewall.changes = 0
+        self.assertEqual(self.sync()["sources"], [GATEWAY])
+        self.pbx_event()
+        self.assertEqual(self.firewall.changes, 0)
 
     def test_sync_without_proxy_bypass(self):
         del self.envfile["BYPASS_SOURCES"]
         os.remove(os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE))
         self.firewall.rules.clear()
-        self.assertEqual(self.sync(), {"endpoints": [], "sources": []})
+        self.firewall.changes = 0
+        self.assertEqual(self.sync(), {"instances": [{"module_id": "nethvoice1", "port": 20999}], "sources": []})
+        self.assertEqual(self.firewall.rules, [])
+        self.assertEqual(self.firewall.changes, 0)
+
+    def test_uninstall_removes_a_redirect_rewritten_by_the_instance_update(self):
+        # The update of NethVoice, up to 1.8.7, moved the redirect to its
+        # new port: the mark tells that it is still a rule of this module
+        self.firewall.rules = [rule.replace('to-port="20999"', 'to-port="21500"') for rule in self.firewall.rules]
+        self.run_script("actions/destroy-module/20firewall")
         self.assertEqual(self.firewall.rules, [])
 
     def test_rules_file_of_first_builds_keeps_the_former_address_and_port(self):
         # The first builds wrote only the list of rules
         path = os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE)
         with open(path, "w") as fp:
-            json.dump(proxy_bypass.rules([GATEWAY], 5060, self.proxy), fp)
+            json.dump(proxy_bypass.rules([GATEWAY], 5060, self.proxy, mark=""), fp)
+        self.firewall.rules.clear()
+        self.firewall.add_rich_rules(proxy_bypass.rules([GATEWAY], 5060, self.proxy, mark=""))
         # First save with the new build: the proxy moves to another address
         # and SIP port
         self.envfile.update(PUBLIC_IP="192.168.10.2", SIP_PORT="5070")
@@ -517,7 +616,7 @@ class ScriptsTest(unittest.TestCase):
         current = {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([GATEWAY], 5070, "192.168.10.2")}
         self.assertEqual({sip_ports.rule_key(rule) for rule in self.firewall.rules}, current)
         # The update of a NethVoice instance writes the old redirect back
-        self.firewall.add_rich_rules([proxy_bypass.rules([GATEWAY], 5060, self.proxy)[0]])
+        self.firewall.add_rich_rules([proxy_bypass.rules([dict(GATEWAY, port=21500)], 5060, self.proxy, mark="")[0]])
         self.pbx_event()
         self.assertEqual({sip_ports.rule_key(rule) for rule in self.firewall.rules}, current)
 
