@@ -134,7 +134,8 @@ class FakeFirewall:
 
     def add_rich_rules(self, rules):
         self.changes += 1
-        if self.fail_add:
+        # The node actions refuse an empty list
+        if self.fail_add or not rules:
             return False
         for rule in rules:
             if self.listed(rule) not in self.rules:
@@ -149,7 +150,7 @@ class FakeFirewall:
 
     def remove_rich_rules(self, rules):
         self.changes += 1
-        if self.fail_remove:
+        if self.fail_remove or not rules:
             return False
         keys = {sip_ports.rule_key(rule) for rule in rules}
         self.rules = [rule for rule in self.rules if sip_ports.rule_key(rule) not in keys]
@@ -559,6 +560,49 @@ class ScriptsTest(unittest.TestCase):
         self.assertNotIn("BYPASS_SOURCES", self.envfile)
         self.pbx_event()
         self.assertEqual(self.firewall.rules, [])
+
+    SAVE = json.dumps({"bypass_sources": [{"address": GATEWAY["address"], "module_id": GATEWAY["module_id"]}]})
+
+    def test_save_that_waited_for_the_uninstall_does_not_bring_the_rules_back(self):
+        self.run_script("actions/destroy-module/20firewall")
+        with self.assertRaises(RuntimeError):
+            self.run_script("actions/configure-module/20configure", self.SAVE)
+        self.assertEqual(self.firewall.rules, [])
+        self.assertNotIn("BYPASS_SOURCES", self.envfile)
+
+    def test_save_after_an_uninstall_that_failed(self):
+        self.firewall.fail_remove = True
+        with self.assertRaises(RuntimeError):
+            self.run_script("actions/destroy-module/20firewall")
+        # The module is still there
+        self.firewall.fail_remove = False
+        self.run_script("actions/configure-module/20configure", self.SAVE)
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
+        self.assertCountEqual(
+            self.firewall.running,
+            [FakeFirewall.listed(rule) for rule in proxy_bypass.rules([GATEWAY], 5060, self.proxy)],
+        )
+
+    def test_uninstall_again_with_the_rules_of_the_first_builds(self):
+        # Saved sources and unmarked rules, without the file of the rules
+        os.unlink(os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE))
+        self.firewall.rules = [FakeFirewall.listed(rule) for rule in proxy_bypass.rules([GATEWAY], 5060, mark="")]
+        with mock.patch.object(sys.modules["agent"], "list_rich_rules", side_effect=Exception("list failed")):
+            with self.assertRaises(Exception):
+                self.run_script("actions/destroy-module/20firewall")
+        self.assertNotEqual(self.firewall.rules, [])
+        self.run_script("actions/destroy-module/20firewall")
+        self.assertEqual(self.firewall.rules, [])
+
+    def test_removed_instance_with_rules_of_a_save_that_failed(self):
+        # The rules were created, then the save failed before it saved
+        # the sources
+        del self.envfile["BYPASS_SOURCES"]
+        self.assertNotEqual(self.firewall.rules, [])
+        del self.instances["nethvoice1"]
+        self.module_removed("nethvoice1")
+        self.assertEqual(self.firewall.rules, [])
+        self.assertNotIn("BYPASS_SOURCES", self.envfile)
 
     def test_uninstall_that_failed_keeps_the_list_cleared(self):
         self.firewall.fail_remove = True

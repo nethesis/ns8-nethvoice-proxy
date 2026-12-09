@@ -35,6 +35,7 @@ MARK_OPTIONS = "level=debug limit value=2/d"
 # not part of the backup: the rules belong to the node.
 APPLIED_RULES_FILE = "bypass_rules.json"
 LOCK_FILE = "bypass_rules.lock"
+REMOVAL_FILE = "bypass_rules.removal"
 
 
 def parse_sources(value):
@@ -190,6 +191,35 @@ def write_applied_rules(applied_rules, unmarked, pending=False):
     os.replace(path + ".tmp", path)
 
 
+def _removal_path():
+    return os.path.join(os.environ.get("AGENT_STATE_DIR", "."), REMOVAL_FILE)
+
+
+def begin_removal():
+    """Called by destroy-module while it holds the lock, before it clears
+    the saved sources. From now on reconcile refuses to create rules: a
+    configure-module that was waiting for the lock cannot create them again
+    after the cleanup, before the agent stops.
+
+    The rules of the first builds are known only from the saved sources:
+    they are recorded here, so that the action still finds them when it is
+    run again after a failure."""
+    applied_rules, unmarked, pending = read_applied_rules()
+    if applied_rules and not os.path.exists(_applied_rules_path()):
+        write_applied_rules(applied_rules, unmarked, pending)
+    with open(_removal_path(), "w"):
+        pass
+
+
+def cancel_removal():
+    """Called by destroy-module when it fails: the module stays, and can be
+    configured again."""
+    try:
+        os.unlink(_removal_path())
+    except FileNotFoundError:
+        pass
+
+
 def reconcile(sources, sip_port, destination, firewall=None):
     """Make the firewall match the bypass sources and raise an exception on
     failure. firewall is the agent module. The firewall is not changed when
@@ -202,6 +232,8 @@ def reconcile(sources, sip_port, destination, firewall=None):
     if firewall is None:
         import agent as firewall
 
+    if sources and os.path.exists(_removal_path()):
+        raise RuntimeError("The module is being removed: the proxy bypass rules are not created")
     applied_rules, unmarked, pending = read_applied_rules()
     new_rules = rules(sources, sip_port, destination)
     # A module that never had a bypass source has nothing to look for
@@ -216,16 +248,24 @@ def reconcile(sources, sip_port, destination, firewall=None):
     ]
     missing = [rule for rule in new_rules if sip_ports.rule_key(rule) not in current_keys]
     if stale or missing or pending:
-        # Record the new rules before adding them: if this change fails
+        # Record the rules before changing them: if this change fails
         # halfway the next one still knows what to remove, and that
         # firewalld has to be reloaded
-        write_applied_rules(
-            applied_rules + [rule for rule in new_rules if rule not in applied_rules], unmarked, pending=True
-        )
+        recorded = list(dict.fromkeys(applied_rules + new_rules + stale))
+        write_applied_rules(recorded, unmarked, pending=True)
+        if not stale and not missing:
+            # Only the reload is left. The node has no action for it, and
+            # its actions refuse an empty list: adding the rules that are
+            # in place, or removing the ones that are gone, changes nothing
+            # and reloads firewalld
+            new_keys = {sip_ports.rule_key(rule) for rule in new_rules}
+            if new_rules:
+                missing = new_rules
+            else:
+                stale = [rule for rule in recorded if sip_ports.rule_key(rule) not in new_keys]
         if stale and not firewall.remove_rich_rules(stale):
             raise RuntimeError("Failed to remove the proxy bypass rules")
-        # With nothing to add or remove, adding no rule reloads firewalld
-        if (missing or not stale) and not firewall.add_rich_rules(missing):
+        if missing and not firewall.add_rich_rules(missing):
             raise RuntimeError("Failed to add the proxy bypass rules")
         # The node actions do not report the failure of a single rule
         current_keys = {sip_ports.rule_key(rule) for rule in firewall.list_rich_rules(raise_on_error=True)}
@@ -322,13 +362,27 @@ def follow_instance_ports(env, instance_ports, firewall=None):
 def remove_instance(env, module_id, instance_ports, firewall=None):
     """Remove the sources of a NethVoice instance that was removed from the
     cluster, with their rules. env is the environment read while holding the
-    lock. Return the sources to save, or None when the instance had none."""
+    lock. Return the sources to save, or None when they did not change.
+
+    An instance with no saved source can still have rules: a
+    configure-module that failed after it created them leaves them
+    recorded, with no source saved. The firewall is read only when the
+    recorded rules are not the ones of the saved sources."""
     saved_sources = parse_sources(env.get("BYPASS_SOURCES"))
     sources = [source for source in saved_sources if source["module_id"] != module_id]
     if sources == saved_sources:
-        return None
+        applied_rules, _, pending = read_applied_rules()
+        on_the_node = [source for source in saved_sources if source["module_id"] in instance_ports]
+        expected = {
+            sip_ports.rule_key(rule)
+            for rule in rules(on_the_node, sip_ports.get_ports(env)[0], listen_address(env))
+        }
+        if not pending and all(sip_ports.rule_key(rule) in expected for rule in applied_rules):
+            return None
     followed = follow_instance_ports(dict(env, BYPASS_SOURCES=format_sources(sources)), instance_ports, firewall)
-    return sources if followed is None else followed
+    if followed is not None:
+        return followed
+    return None if sources == saved_sources else sources
 
 
 def local_instances():

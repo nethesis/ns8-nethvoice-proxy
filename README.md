@@ -172,8 +172,11 @@ rules behind, because the next one removes them. The file is not part of
 the backup. `configure-module`, `destroy-module` and the event handlers
 take the same lock before they read the saved list and change the
 firewall, so they never work on a list another one has just replaced.
-`destroy-module` also clears the saved list, so an event handled after it
-does not create the rules again.
+`destroy-module` also clears the saved list and records that the module is
+being removed, so an event handled after it does not create the rules
+again, and a `configure-module` with bypass sources that was waiting for
+the lock fails. If `destroy-module` fails the module can be configured
+again.
 
 The redirect carries the name of the module that created it, in a `log`
 element, which is the only free text of a rich rule:
