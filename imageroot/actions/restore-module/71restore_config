@@ -41,11 +41,21 @@ with open('config_dump.json', 'r') as f:
             for iface in list_ifaces
             for addr in iface['addresses']
     ):
-        configure_response = agent.tasks.run(
-            agent_id=os.environ['AGENT_ID'],
-            action='configure-module',
-            data=config
-        )
+        # The local networks of the backup were saved on its module, so
+        # configure-module accepts them as it accepts the ones saved here:
+        # a network with prefix 0 is refused only when it is new. The
+        # environment of the backup is not restored, so tell it which ones
+        # they are.
+        if config.get('local_networks'):
+            agent.set_env('RESTORED_LOCALNETWORKS', ','.join(config['local_networks']))
+        try:
+            configure_response = agent.tasks.run(
+                agent_id=os.environ['AGENT_ID'],
+                action='configure-module',
+                data=config
+            )
+        finally:
+            agent.unset_env('RESTORED_LOCALNETWORKS')
         agent.assert_exp(configure_response['exit_code'] == 0)
         # By default there is a rate limiting of maximum one reload in five
         # seconds to be waited before executing a new RPC reload. Executing two

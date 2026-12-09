@@ -11,10 +11,17 @@
 # the device.
 
 import json
+import os
 import sys
 
 import agent
 import proxy_bypass
+
+# Only the cluster removes a module: an event with this name published by
+# another module must not remove the rules of an instance that is still here
+if os.environ.get("AGENT_EVENT_SOURCE") != "cluster":
+    print(agent.SD_WARNING + f'Ignoring the event: unexpected source {os.environ.get("AGENT_EVENT_SOURCE")}', file=sys.stderr)
+    sys.exit(0)
 
 event = json.load(sys.stdin)
 

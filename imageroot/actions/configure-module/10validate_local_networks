@@ -27,8 +27,10 @@ data = json.load(sys.stdin)
 if "local_networks" in data:
     local_network = ""
     # A saved network is always accepted: the update of the module and the
-    # settings form send the saved list back
+    # settings form send the saved list back. The restore of a backup sends
+    # the list saved on the module of the backup: see restore-module.
     saved_networks = (os.environ.get("LOCALNETWORKS") or "").split(",")
+    saved_networks += (os.environ.get("RESTORED_LOCALNETWORKS") or "").split(",")
     try:
         for local_network in data["local_networks"]:
             # Prefix 0 would treat every device as local

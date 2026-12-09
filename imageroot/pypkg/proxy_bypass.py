@@ -150,6 +150,20 @@ def stale_rules(applied_rules, new_rules, firewall_rules, endpoints=()):
     return list(dict.fromkeys(stale))
 
 
+def _redirect_endpoints(applied_rules):
+    """Return the [address, SIP port] pairs of the redirect rules: the
+    addresses and ports of the proxy they were created for."""
+    endpoints = []
+    for rule in applied_rules:
+        if "forward-port" not in rule:
+            continue
+        fields = dict(re.findall(r'(destination address|port)="?([^" ]+)"?', rule.split("to-port")[0]))
+        endpoint = [fields.get("destination address"), int(fields.get("port") or 0)]
+        if all(endpoint) and endpoint not in endpoints:
+            endpoints.append(endpoint)
+    return endpoints
+
+
 def _applied_rules_path():
     return os.path.join(os.environ.get("AGENT_STATE_DIR", "."), APPLIED_RULES_FILE)
 
@@ -165,9 +179,10 @@ def read_applied_rules():
             state = json.load(fp)
     except FileNotFoundError:
         return rules(parse_sources(os.environ.get("BYPASS_SOURCES")), sip_ports.get_ports()[0]), []
-    # The first builds wrote only the list of rules
+    # The first builds wrote only the list of rules: the addresses and the
+    # ports of the proxy are the ones of its redirects
     if isinstance(state, list):
-        return state, []
+        return state, _redirect_endpoints(state)
     return state["rules"], state["endpoints"]
 
 

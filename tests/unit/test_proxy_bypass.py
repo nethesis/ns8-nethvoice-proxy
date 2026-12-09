@@ -377,7 +377,7 @@ class ScriptsTest(unittest.TestCase):
             "BYPASS_SOURCES": proxy_bypass.format_sources([GATEWAY]),
         }
         agent = types.ModuleType("agent")
-        agent.SD_INFO = agent.SD_NOTICE = ""
+        agent.SD_INFO = agent.SD_NOTICE = agent.SD_WARNING = ""
         agent.list_rich_rules = self.firewall.list_rich_rules
         agent.add_rich_rules = self.firewall.add_rich_rules
         agent.remove_rich_rules = self.firewall.remove_rich_rules
@@ -403,9 +403,26 @@ class ScriptsTest(unittest.TestCase):
         starts the process."""
         return mock.patch.dict(os.environ, dict(self.envfile, AGENT_STATE_DIR=self.state_dir.name), clear=True)
 
-    def run_script(self, path, stdin=""):
-        with self.process(), mock.patch("sys.stdin", io.StringIO(stdin)), mock.patch("sys.stderr", io.StringIO()):
-            runpy.run_path(str(IMAGEROOT / path), run_name="__main__")
+    def run_script(self, path, stdin="", **env):
+        """Run a step and return what it wrote to the standard output. env
+        are the variables the agent adds to the ones of the module."""
+        stdout = io.StringIO()
+        with self.process(), mock.patch.dict(os.environ, env), mock.patch("sys.stdin", io.StringIO(stdin)), mock.patch("sys.stderr", io.StringIO()), mock.patch("sys.stdout", stdout):
+            try:
+                runpy.run_path(str(IMAGEROOT / path), run_name="__main__")
+            except SystemExit as ex:
+                self.exit_code = ex.code
+        return stdout.getvalue()
+
+    def module_removed(self, module_id, source="cluster"):
+        self.run_script(
+            "events/module-removed/20bypass_rules",
+            json.dumps({"module": module_id, "node": 1}),
+            AGENT_EVENT_SOURCE=source,
+        )
+
+    def sync(self):
+        return json.loads(self.run_script("actions/sync-bypass-rules/20sync"))
 
     def pbx_event(self):
         self.run_script("events/pbx-settings-changed/20bypass_rules")
@@ -437,15 +454,90 @@ class ScriptsTest(unittest.TestCase):
             {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)},
         )
 
+    def test_sync_moves_the_rules_and_reports_them(self):
+        self.instances["nethvoice1"] = 21500
+        moved = dict(GATEWAY, port=21500)
+        self.assertEqual(self.sync(), {"endpoints": [{"address": self.proxy, "port": 5060}], "sources": [moved]})
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([moved]))
+        self.assertEqual(
+            {sip_ports.rule_key(rule) for rule in self.firewall.rules},
+            {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)},
+        )
+
+    def test_sync_recovers_after_a_failed_attempt(self):
+        # The instance moved its port, and the firewall refuses the change
+        self.instances["nethvoice1"] = 21500
+        self.firewall.fail_add = True
+        with self.assertRaises(RuntimeError):
+            self.sync()
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
+        # The caller runs the action again
+        self.firewall.fail_add = False
+        moved = dict(GATEWAY, port=21500)
+        self.assertEqual(self.sync()["sources"], [moved])
+        self.assertEqual(
+            {sip_ports.rule_key(rule) for rule in self.firewall.rules},
+            {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)},
+        )
+
+    def test_sync_recovers_after_a_lost_event(self):
+        # The event of the port change never reached the handler
+        self.instances["nethvoice1"] = 21500
+        self.assertEqual(self.sync()["sources"], [dict(GATEWAY, port=21500)])
+
+    def test_sync_reports_former_addresses_and_ports(self):
+        self.envfile.update(PUBLIC_IP="192.168.10.2", SIP_PORT="5070")
+        self.assertEqual(self.sync()["endpoints"], [
+            {"address": self.proxy, "port": 5060},
+            {"address": "192.168.10.2", "port": 5070},
+        ])
+
+    def test_sync_leaves_out_the_sources_without_rules(self):
+        del self.instances["nethvoice1"]
+        self.assertEqual(self.sync()["sources"], [])
+        self.assertEqual(self.firewall.rules, [])
+
+    def test_sync_without_proxy_bypass(self):
+        del self.envfile["BYPASS_SOURCES"]
+        os.remove(os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE))
+        self.firewall.rules.clear()
+        self.assertEqual(self.sync(), {"endpoints": [], "sources": []})
+        self.assertEqual(self.firewall.rules, [])
+
+    def test_rules_file_of_first_builds_keeps_the_former_address_and_port(self):
+        # The first builds wrote only the list of rules
+        path = os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE)
+        with open(path, "w") as fp:
+            json.dump(proxy_bypass.rules([GATEWAY], 5060, self.proxy), fp)
+        # First save with the new build: the proxy moves to another address
+        # and SIP port
+        self.envfile.update(PUBLIC_IP="192.168.10.2", SIP_PORT="5070")
+        with self.process():
+            proxy_bypass.reconcile([GATEWAY], 5070, "192.168.10.2")
+        current = {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([GATEWAY], 5070, "192.168.10.2")}
+        self.assertEqual({sip_ports.rule_key(rule) for rule in self.firewall.rules}, current)
+        # The update of a NethVoice instance writes the old redirect back
+        self.firewall.add_rich_rules([proxy_bypass.rules([GATEWAY], 5060, self.proxy)[0]])
+        self.pbx_event()
+        self.assertEqual({sip_ports.rule_key(rule) for rule in self.firewall.rules}, current)
+
     def test_removed_instance(self):
         del self.instances["nethvoice1"]
-        self.run_script("events/module-removed/20bypass_rules", json.dumps({"module": "nethvoice1", "node": 1}))
+        self.module_removed("nethvoice1")
         self.assertEqual(self.firewall.rules, [])
         self.assertNotIn("BYPASS_SOURCES", self.envfile)
 
+    def test_removal_event_of_another_sender_is_ignored(self):
+        # The instance is still on the node, and a module publishes the
+        # event the cluster publishes when it removes one
+        rules = list(self.firewall.rules)
+        self.module_removed("nethvoice1", source="module/mail1")
+        self.assertEqual(self.firewall.rules, rules)
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
+
     def test_removal_of_another_module(self):
         rules = list(self.firewall.rules)
-        self.run_script("events/module-removed/20bypass_rules", json.dumps({"module": "mail1", "node": 1}))
+        self.module_removed("mail1")
         self.assertEqual(self.firewall.rules, rules)
         self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
 
