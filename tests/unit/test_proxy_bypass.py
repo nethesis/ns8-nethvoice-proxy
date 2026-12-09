@@ -507,9 +507,6 @@ class ScriptsTest(unittest.TestCase):
             AGENT_EVENT_SOURCE=source,
         )
 
-    def sync(self):
-        return json.loads(self.run_script("actions/sync-bypass-rules/20sync"))
-
     def pbx_event(self):
         self.run_script("events/pbx-settings-changed/20bypass_rules")
 
@@ -540,62 +537,46 @@ class ScriptsTest(unittest.TestCase):
             {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)},
         )
 
-    def test_sync_moves_the_rules_and_reports_them(self):
+    def test_event_recovers_after_a_failed_attempt(self):
+        # The instance moved its port, and the firewall refuses the change
         self.instances["nethvoice1"] = 21500
+        self.firewall.fail_add = True
+        with self.assertRaises(RuntimeError):
+            self.pbx_event()
+        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
+        # The next event, or a save of the settings
+        self.firewall.fail_add = False
+        self.pbx_event()
         moved = dict(GATEWAY, port=21500)
-        self.assertEqual(self.sync(), {"instances": [{"module_id": "nethvoice1", "port": 21500}], "sources": [moved]})
         self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([moved]))
         self.assertEqual(
             {sip_ports.rule_key(rule) for rule in self.firewall.rules},
             {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)},
         )
 
-    def test_sync_recovers_after_a_failed_attempt(self):
-        # The instance moved its port, and the firewall refuses the change
-        self.instances["nethvoice1"] = 21500
-        self.firewall.fail_add = True
-        with self.assertRaises(RuntimeError):
-            self.sync()
-        self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
-        # The caller runs the action again
-        self.firewall.fail_add = False
-        moved = dict(GATEWAY, port=21500)
-        self.assertEqual(self.sync()["sources"], [moved])
-        self.assertEqual(
-            {sip_ports.rule_key(rule) for rule in self.firewall.rules},
-            {sip_ports.rule_key(rule) for rule in proxy_bypass.rules([moved], 5060, self.proxy)},
-        )
-
-    def test_sync_recovers_after_a_lost_event(self):
-        # The event of the port change never reached the handler
-        self.instances["nethvoice1"] = 21500
-        self.assertEqual(self.sync()["sources"], [dict(GATEWAY, port=21500)])
-
-    def test_sync_reports_the_sources_of_an_instance_it_does_not_see(self):
-        # The instance is missing from the service discovery: its rules
-        # are removed, and the caller must know that they are not in place
+    def test_event_keeps_the_source_of_an_instance_it_does_not_see(self):
+        # The instance is missing from the service discovery
         del self.instances["nethvoice1"]
-        self.assertEqual(self.sync(), {"instances": [], "sources": [dict(GATEWAY, port=None)]})
+        self.pbx_event()
         self.assertEqual(self.firewall.rules, [])
         self.assertEqual(self.envfile["BYPASS_SOURCES"], proxy_bypass.format_sources([GATEWAY]))
 
-    def test_sync_does_not_change_the_firewall_when_the_rules_are_in_place(self):
+    def test_event_does_not_change_the_firewall_when_the_rules_are_in_place(self):
         self.firewall.changes = 0
-        self.assertEqual(self.sync()["sources"], [GATEWAY])
         self.pbx_event()
         self.assertEqual(self.firewall.changes, 0)
 
-    def test_sync_without_proxy_bypass(self):
+    def test_event_without_proxy_bypass(self):
         del self.envfile["BYPASS_SOURCES"]
         os.remove(os.path.join(self.state_dir.name, proxy_bypass.APPLIED_RULES_FILE))
         self.firewall.rules.clear()
         self.firewall.changes = 0
-        self.assertEqual(self.sync(), {"instances": [{"module_id": "nethvoice1", "port": 20999}], "sources": []})
+        self.pbx_event()
         self.assertEqual(self.firewall.rules, [])
         self.assertEqual(self.firewall.changes, 0)
 
     def test_uninstall_removes_a_redirect_rewritten_by_the_instance_update(self):
-        # The update of NethVoice, up to 1.8.7, moved the redirect to its
+        # The update of NethVoice moved the redirect to its
         # new port: the mark tells that it is still a rule of this module
         self.firewall.rules = [rule.replace('to-port="20999"', 'to-port="21500"') for rule in self.firewall.rules]
         self.run_script("actions/destroy-module/20firewall")

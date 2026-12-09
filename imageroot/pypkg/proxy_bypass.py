@@ -134,9 +134,9 @@ def stale_rules(applied_rules, new_rules, firewall_rules, mark="", unmarked=()):
     are not part of the new ones, and every redirect of the firewall that
     was created here and is not one of the new rules.
 
-    The update of a NethVoice instance that moves its SIP port, up to
-    version 1.8.7, rewrites the target port of the redirect rules, and can
-    add its rewritten redirect after the rule was removed here. So a
+    The update of a NethVoice instance that moves its SIP port rewrites
+    the target port of the redirect rules, and can add its rewritten
+    redirect after the rule was removed here. So a
     redirect created here is searched whatever its target port is: it is a
     redirect with mark, or one equal to one of unmarked, the redirects the
     first builds of the proxy bypass created without a mark. Any other rule

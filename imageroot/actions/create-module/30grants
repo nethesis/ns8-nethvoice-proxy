@@ -16,9 +16,6 @@ routeadm_actions=(
     get-route
     remove-route
     list-routes
-    # A NethVoice instance already has this role: it runs the action after
-    # it moved its SIP port
-    sync-bypass-rules
 )
 redis-exec SADD "${AGENT_ID}/roles/routeadm" "${routeadm_actions[@]}"
 
