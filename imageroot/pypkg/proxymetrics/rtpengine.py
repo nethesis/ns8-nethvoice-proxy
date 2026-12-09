@@ -58,8 +58,9 @@ def render(stats):
         ("sessions", "gauge", "Current relay sessions", current, "sessionstotal"),
         ("transcoded_media", "gauge", "Media currently being transcoded", current, "transcodedmedia"),
         ("uptime_seconds", "gauge", "Seconds since RTPengine started", total, "uptime"),
-        ("relayed_packets_total", "counter", "Packets relayed", total, "relayedpackets"),
-        ("packet_errors_total", "counter", "Relay packet errors", total, "relayedpacketerrors"),
+        ("relayed_packets_total", "counter", "Packets counted by the relay, including packets dropped before forwarding",
+         total, "relayedpackets"),
+        ("packet_errors_total", "counter", "Packet processing errors in the relay", total, "relayedpacketerrors"),
         ("rejected_sessions_total", "counter", "Rejected relay sessions", total, "rejectedsessions"),
     ):
         family(name, kind, help_text, [("", count(source, key))])

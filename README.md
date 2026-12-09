@@ -245,16 +245,18 @@ are disabled. Each metric below has the prefix `nethvoice_proxy_kamailio_`.
 Each read has a four-second deadline and a 1 MiB reply limit. A failed read
 omits that collector's values and sets its `nethvoice_proxy_exporter_collector_up`
 to 0. A verified empty dispatcher exports zero in all four states.
-Check the module textfile modification time as well as collector health. A node
-scrape can serve the previous export when the whole module export times out.
+NS8 keeps the previous textfile after an export timeout and preserves its
+modification time when a successful export produces identical output. Check
+the node's `refresh-module-metrics.service` journal for export timeouts.
 
 ### RTPengine relay statistics
 
 Every five minutes the proxy reads `list jsonstats` once from RTPengine's local
 control socket, including when alerts are disabled. The
 `nethvoice_proxy_rtpengine_` families cover current sessions, transcoded media,
-uptime in seconds, relayed packets, relay packet errors, rejected sessions and
-session timeouts by reason. Relay packet errors measure forwarding at this proxy.
+uptime in seconds, packet counts, packet processing errors, rejected sessions and
+session timeouts by reason. `relayed_packets_total` includes packets counted on
+ingress and later dropped, so it can increase even when no packets are forwarded.
 For cumulative counters use a reset-aware rate or increase over multiple fresh
 exports. Uptime helps identify a restart.
 
@@ -262,8 +264,7 @@ exports. Uptime helps identify a restart.
 (`internal`, `external`, `local`). Compare free with capacity within a role.
 In NAT deployments two roles can use the same physical pool. Metrics apply to the
 whole proxy. A failed read sets `nethvoice_proxy_exporter_collector_up{collector="rtpengine"}`
-to zero and omits the relay metrics. Check the module textfile modification time
-as well as collector health before interpreting an unchanged gauge.
+to zero and omits the relay metrics from the next successful export.
 
 ## Uninstall
 
