@@ -389,8 +389,13 @@ Website: [kamailio](https://www.kamailio.org/w/)
 
 #### Kamailio 6.0 upgrade
 
-The module runs Kamailio 6.0 on Ubuntu 24.04. Older releases ran Kamailio 5.8
-on Ubuntu 20.04.
+The module runs Kamailio 6.0 on Debian 13 (trixie), with OpenSSL 3.5. Older
+releases ran Kamailio 5.8 on Ubuntu 20.04.
+
+The Dockerfile pins the exact Kamailio package version, so every build
+installs the same release. The Kamailio repository keeps only the newest
+release: when upstream publishes a new one, the build fails until
+`KAMAILIO_VERSION` in `modules/kamailio/Dockerfile` is bumped to it.
 
 The only database change required by Kamailio 6.0 is the `htable` table:
 `key_name` grows from 64 to 256 characters and `key_value` from 128 to 512.
