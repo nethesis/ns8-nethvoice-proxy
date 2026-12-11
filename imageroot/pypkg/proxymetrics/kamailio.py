@@ -28,11 +28,14 @@ NV_TRUNK_REG_TAG.
 """
 
 import concurrent.futures
+import http.client
 import json
+import socket
 import subprocess
 import sys
-import urllib.error
-import urllib.request
+import threading
+import time
+import urllib.parse
 
 from .runner import CheckUnavailable
 
@@ -46,28 +49,64 @@ def escape(value):
     return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
 
 
-def rpc(method, params, url=RPC_URL):
-    """Call a Kamailio JSON-RPC method; raise CheckUnavailable when it cannot be called."""
-    body = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": 1}).encode()
-    request = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    # Kamailio listens on localhost: an HTTP proxy of the environment must not be used
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _stop_read(sock):
+    # A peer can keep sending small chunks faster than the socket idle timeout.
     try:
-        with opener.open(request, timeout=TIMEOUT) as response:
-            answer = json.load(response)
-    except urllib.error.HTTPError as ex:
-        # Kamailio answers, with an HTTP error: report its message, e.g. "No such htable"
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
+def rpc(method, params, url=RPC_URL, *, max_bytes=None):
+    """Call the module's loopback RPC endpoint directly, bypassing HTTP proxies."""
+    body = json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": 1})
+    dest = urllib.parse.urlsplit(url)
+    conn = http.client.HTTPConnection(dest.hostname, dest.port, timeout=TIMEOUT)
+    end = time.monotonic() + TIMEOUT
+    timer = None
+    try:
+        conn.connect()
+        if max_bytes is not None:
+            timer = threading.Timer(max(0, end - time.monotonic()), _stop_read, (conn.sock,))
+            timer.start()
+        conn.request("POST", dest.path, body, {"Content-Type": "application/json"})
+        with conn.getresponse() as response:
+            status = response.status
+            declared = response.length
+            if max_bytes is not None and declared is not None and declared > max_bytes:
+                raise CheckUnavailable("Kamailio JSON-RPC response exceeded its limit")
+            data = response.read() if max_bytes is None else response.read(max_bytes + 1)
+            if max_bytes is not None and declared is not None and len(data) != declared:
+                raise CheckUnavailable("Incomplete Kamailio JSON-RPC response")
+            if max_bytes is not None and (len(data) > max_bytes or time.monotonic() >= end):
+                raise CheckUnavailable("Kamailio JSON-RPC response exceeded its limit")
         try:
-            message = json.load(ex).get("error", {}).get("message", "")
-        except (OSError, ValueError, AttributeError):
-            message = ""
-        ex.close()
-        raise CheckUnavailable("Kamailio JSON-RPC %s failed: %s" % (method, message or "HTTP %d" % ex.code)) from None
-    except (OSError, ValueError) as ex:
-        raise CheckUnavailable("Kamailio JSON-RPC not reachable: %s" % (getattr(ex, "reason", None) or ex)) from None
-    if "error" in answer:
-        raise CheckUnavailable("Kamailio JSON-RPC %s failed: %s" % (method, answer["error"].get("message", "")))
-    return answer.get("result")
+            answer = json.loads(data)
+        except (ValueError, RecursionError):
+            answer = None
+        if max_bytes is not None and (not isinstance(answer, dict) or answer.get("jsonrpc") != "2.0"
+                                      or type(answer.get("id")) is not int or answer["id"] != 1):
+            raise CheckUnavailable("Invalid Kamailio JSON-RPC reply")
+        error = answer.get("error") if isinstance(answer, dict) else None
+        if status != 200 or error is not None:
+            message = error.get("message") if isinstance(error, dict) else None
+            if (method == "dispatcher.list" and status in (200, 500)
+                    and message == "No Destination Sets" and error.get("code") == 500):
+                return {"NRSETS": 0, "RECORDS": []}
+            # Only the legacy trunk collector exposes the daemon's error message.
+            reason = "HTTP %d" % status if status != 200 else "RPC error"
+            if max_bytes is None and message:
+                reason = message
+            raise CheckUnavailable("Kamailio JSON-RPC %s failed: %s" % (method, reason))
+        if not isinstance(answer, dict) or "result" not in answer:
+            raise CheckUnavailable("Invalid Kamailio JSON-RPC reply")
+        return answer["result"]
+    except (OSError, http.client.HTTPException):
+        raise CheckUnavailable("Kamailio JSON-RPC not reachable") from None
+    finally:
+        if timer is not None:
+            timer.cancel()
+        conn.close()
 
 
 def read_entries(table, call=rpc):
