@@ -15,9 +15,13 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "pypkg"))
 
-from proxymetrics import kamailio, runner, systemd  # noqa: E402
+from proxymetrics import kamailio, kamailio_stats, rtpengine, runner, systemd  # noqa: E402
 
 sys.stdout.write(runner.run([
     ("systemd", systemd.collect),
     ("kamailio", kamailio.collect),
+    ("kamailio_tm", kamailio_stats.collect_tm),
+    ("kamailio_stats", kamailio_stats.collect_stats),
+    ("kamailio_dispatcher", kamailio_stats.collect_dispatcher),
+    ("rtpengine", rtpengine.collect),
 ]))

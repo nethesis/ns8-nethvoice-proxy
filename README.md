@@ -105,7 +105,7 @@ Remote clients are unaffected and continue to use the SIP ports with
 the public IP in SDP.
 
 The network directly attached to `address` is detected automatically from
-the routing table. Additional subnets can be declared explicitly via
+the address and prefix of its interface. Additional subnets can be declared explicitly via
 `local_networks`.
 
 Example:
@@ -115,9 +115,112 @@ Example:
         "addresses": {"address": "192.168.1.1", "public_address": "1.2.3.4"},
         "local_networks": ["192.168.1.0/24", "10.0.0.0/8"]}'
 
-The `local_networks` field accepts an array of CIDR-notation IPv4 subnets.
+The `local_networks` field accepts an array of CIDR-notation IPv4 subnets;
+an address without prefix is a single host. A network with prefix `0` is
+refused, unless it is already saved or comes from a backup. In the UI it is the *Local
+networks* field of the *Advanced* tab of the settings, one network per
+line; the field is shown when a public address is set.
 Port-forwarding rules are applied and removed automatically when the
 configuration is updated or the module is destroyed.
+
+## Proxy bypass
+
+Some local gateways and trunks do not work through the proxy. The optional
+`bypass_sources` parameter of `configure-module` sends their SIP traffic
+straight to a NethVoice instance running on the same node as the proxy.
+In the UI it is the *Proxy bypass* list of the *Advanced* tab of the
+settings.
+
+Each item has the IPv4 address of the device and the NethVoice instance
+that receives its traffic:
+
+    api-cli run module/nethvoice-proxy1/configure-module --data \
+      '{"fqdn": "proxy.example.com",
+        "addresses": {"address": "192.168.1.1", "public_address": "1.2.3.4"},
+        "bypass_sources": [{"address": "192.168.1.245", "module_id": "nethvoice1"}]}'
+
+For each item the module creates two firewall rich rules, both with
+priority `-10`:
+
+1. a redirect of the SIP port of the proxy, over UDP, to the SIP port of
+   the NethVoice instance. The priority places it before the redirect
+   rules of the local networks, which have none: without it, a device
+   inside a local network keeps reaching Kamailio. The rule matches only
+   the address the proxy listens on, so the traffic the device sends to
+   another address of the node is left alone.
+2. an accept rule for the SIP port of the instance. Asterisk writes that
+   port in its `Contact` header, so the device sends there the requests
+   that follow the first one, such as `ACK` and `BYE`. Without it an
+   inbound call is closed after 32 seconds.
+
+The SIP port of the instance comes from its `sip` service over UDP. The
+rules follow the changes of the SIP port and of the address of the proxy,
+and they are removed when the item is removed or the module is destroyed.
+When the instance moves its SIP port it publishes the
+`pbx-settings-changed` event, and the proxy moves both rules to the new
+port. When the instance is removed from the cluster, the `module-removed`
+event removes its items and their rules: the node gives the SIP port of
+the instance to another module. The event is followed only when the
+cluster publishes it. The rules of an instance that is not found
+on the node are removed in any case, and its items stay in the list until
+the next `configure-module`.
+
+The rules that are, or may be, in the firewall are recorded in the
+`bypass_rules.json` file of the module state, before and after each
+firewall change: a `configure-module` that fails halfway does not leave
+rules behind, because the next one removes them. The file is not part of
+the backup. `configure-module`, `destroy-module` and the event handlers
+take the same lock before they read the saved list and change the
+firewall, so they never work on a list another one has just replaced.
+`destroy-module` also clears the saved list and records that the module is
+being removed, so an event handled after it does not create the rules
+again, and a `configure-module` with bypass sources that was waiting for
+the lock fails. If `destroy-module` fails the module can be configured
+again.
+
+The redirect carries the name of the module that created it, in a `log`
+element, which is the only free text of a rich rule:
+
+    log prefix="nethvoice-proxy1-bypass" level="debug" limit value="2/d"
+
+firewalld keeps the element in the rule. What it does with it depends on
+its version: firewalld 1.3 (Rocky Linux 9) does not log a redirect, while
+firewalld 2.3 (Debian 13) writes a line in the kernel log for a packet
+that matches the rule, at the `debug` level and with that prefix. The
+limit keeps it to a few lines at first, then two a day for each rule. The
+module removes at the next firewall change every redirect with its own
+name that is not in the list, whatever the address and the SIP port of
+the proxy are now. Any other rule is left alone, even one made by hand
+with the same priority, destination and port. Do not create rules with
+that element by hand.
+
+The update of a NethVoice instance that moves its SIP port rewrites the
+target port of every redirect to the old port, the ones of the proxy
+bypass too, and can write one back while the proxy is moving or removing
+it. The proxy removes such a rule at its next firewall change. It cannot
+when it is uninstalled during that update: the redirect stays in the
+firewall, and has to be removed by hand with `firewall-cmd`; the name of
+the removed module tells which one it is. So do not uninstall the proxy
+while a NethVoice instance of the node is updating.
+
+The saved list has the UUID of each NethVoice instance, and
+`get-configuration` returns it as `module_uuid` for the backup. On
+restore the instance is found by its UUID, because its module ID can
+belong to another instance of the new node; an item whose instance is not
+on the node is left out.
+
+When the
+parameter is not part of the input the saved list is kept; send an empty
+list to remove every item. An item whose NethVoice instance is no longer
+on the node is dropped at the next `configure-module`.
+
+Only UDP is bypassed. A device that is already sending SIP traffic to the
+proxy keeps reaching it until its connection tracking entry expires,
+about two minutes after its last packet: stop the device for that time,
+or restart the node.
+
+On the NethVoice side the trunk of the device must have no outbound
+proxy, and it identifies the device by its IP address.
 
 ## Debug
 
@@ -230,6 +333,41 @@ Known limit: moving or cloning the module stops kamailio and postgres on
 purpose, while they stay enabled. If the transfer takes more than 10 minutes,
 `ServiceDown` with `reason=stopped` fires for them. The alert clears by itself
 when the services start again or the old instance is removed.
+
+### Kamailio runtime metrics
+
+Every five minutes the proxy reads three local Kamailio RPCs, including when alerts
+are disabled. Each metric below has the prefix `nethvoice_proxy_kamailio_`.
+
+| Collector | Metrics | Interpretation |
+| --- | --- | --- |
+| `kamailio_tm` | `transactions`, `waiting_transactions` | Current SIP transactions and the subset retained for cleanup after completion. |
+| `kamailio_stats` | `shared_memory_free_bytes`, `shared_memory_capacity_bytes`, `tcp_connect_failures_total`, `tcp_resets_total` | Shared memory headroom, failed outbound TCP connects and resets received on established connections. Use a reset-aware increase or rate over several exports for the TCP counters. |
+| `kamailio_dispatcher` | `dispatcher_destinations{state}` | Counts loaded entries by active, inactive, trying and disabled state. Several entries may route to one PBX. An active entry can lack a recent reachability probe. |
+
+Each read has a four-second deadline and a 1 MiB reply limit. A failed read
+omits that collector's values and sets its `nethvoice_proxy_exporter_collector_up`
+to 0. A verified empty dispatcher exports zero in all four states.
+NS8 keeps the previous textfile after an export timeout and preserves its
+modification time when a successful export produces identical output. Check
+the node's `refresh-module-metrics.service` journal for export timeouts.
+
+### RTPengine relay statistics
+
+Every five minutes the proxy reads `list jsonstats` once from RTPengine's local
+control socket, including when alerts are disabled. The
+`nethvoice_proxy_rtpengine_` families cover current sessions, transcoded media,
+uptime in seconds, packet counts, packet processing errors, rejected sessions and
+session timeouts by reason. `relayed_packets_total` includes packets counted on
+ingress and later dropped, so it can increase even when no packets are forwarded.
+For cumulative counters use a reset-aware rate or increase over multiple fresh
+exports. Uptime helps identify a restart.
+
+`ports_free` and `ports_capacity` report UDP ports for each configured role
+(`internal`, `external`, `local`). Compare free with capacity within a role.
+In NAT deployments two roles can use the same physical pool. Metrics apply to the
+whole proxy. A failed read sets `nethvoice_proxy_exporter_collector_up{collector="rtpengine"}`
+to zero and omits the relay metrics from the next successful export.
 
 ## Uninstall
 
