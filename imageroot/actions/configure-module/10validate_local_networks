@@ -26,10 +26,17 @@ data = json.load(sys.stdin)
 
 if "local_networks" in data:
     local_network = ""
+    # A saved network is always accepted: the update of the module and the
+    # settings form send the saved list back. The restore of a backup sends
+    # the list saved on the module of the backup: see restore-module.
+    saved_networks = (os.environ.get("LOCALNETWORKS") or "").split(",")
+    saved_networks += (os.environ.get("RESTORED_LOCALNETWORKS") or "").split(",")
     try:
         for local_network in data["local_networks"]:
-            ipaddress.IPv4Network(local_network)
+            # Prefix 0 would treat every device as local
+            if ipaddress.IPv4Network(local_network).prefixlen == 0 and local_network not in saved_networks:
+                raise ValueError("prefix 0")
     except ValueError:
         agent.set_status('validation-failed')
-        json.dump([{'field':'service_networks','value': local_network,'error':'local_network_netmask_is_not_valid'}], fp=sys.stdout)
+        json.dump([{'field':'local_networks','parameter':'local_networks','value': local_network,'error':'local_network_netmask_is_not_valid'}], fp=sys.stdout)
         sys.exit(3)
