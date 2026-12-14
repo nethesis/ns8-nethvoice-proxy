@@ -10,7 +10,7 @@ ENV KAMAILIO_VERSION="6.0"
 
 RUN apt-get update && apt-get install --no-install-recommends --assume-yes ca-certificates gnupg wget && rm -rf /var/lib/apt/lists/*
 RUN wget -O- https://deb.kamailio.org/kamailiodebkey.gpg | gpg --dearmor -o /usr/share/keyrings/kamailio.gpg
-RUN echo "deb [signed-by=/usr/share/keyrings/kamailio.gpg] http://deb.kamailio.org/kamailio60 noble main" > /etc/apt/sources.list.d/kamailio.list
+RUN echo "deb [signed-by=/usr/share/keyrings/kamailio.gpg] https://deb.kamailio.org/kamailio60 noble main" > /etc/apt/sources.list.d/kamailio.list
 RUN apt-get update && apt-get install --no-install-recommends --assume-yes \
     kamailio=${KAMAILIO_VERSION}.* \
     kamailio-extra-modules=${KAMAILIO_VERSION}.* \
