@@ -5,7 +5,21 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 
+# Widen the htable columns to the sizes of the Kamailio 6.0 schema.
+#
+# update-module runs the next scripts and ends successfully also when this
+# one fails: say clearly in the log what is left to do.
+
 set -euo pipefail
+exec 1>&2 # ensure any output is sent to stderr
+
+SD_ERR='<3>' # systemd-journal log severity code
+
+migration_failed() {
+    echo "${SD_ERR}Kamailio 6.0 schema migration failed: $1"
+    echo "${SD_ERR}The htable columns keep the old sizes. Update the module again to retry the migration."
+    exit 1
+}
 
 for i in {1..30}; do
     if podman exec -e PGCONNECT_TIMEOUT=2 postgres psql -U "$POSTGRES_USER" "$POSTGRES_DB" -c "SELECT 1;" &> /dev/null; then
@@ -13,15 +27,34 @@ for i in {1..30}; do
     fi
 
     if [ "$i" -eq 30 ]; then
-        echo "PostgreSQL is not ready for Kamailio 6.0 schema migration" >&2
-        exit 1
+        migration_failed "PostgreSQL is not ready"
     fi
 
     sleep 1
 done
 
-podman exec -i postgres psql -v ON_ERROR_STOP=1 -qU "$POSTGRES_USER" "$POSTGRES_DB" <<'SQL'
-ALTER TABLE public.htable
-    ALTER COLUMN key_name TYPE character varying(256),
-    ALTER COLUMN key_value TYPE character varying(512);
+# Change a column only when it is smaller than required: a table already
+# migrated is not locked or rewritten, and a wider column is not shrunk.
+# The lock timeout stops the update from waiting forever on a busy table.
+podman exec -i postgres psql -X -v ON_ERROR_STOP=1 -qU "$POSTGRES_USER" "$POSTGRES_DB" <<'SQL' || migration_failed "the htable columns could not be changed"
+SET lock_timeout = '10s';
+DO $$
+DECLARE
+    required record;
+BEGIN
+    FOR required IN
+        SELECT * FROM (VALUES ('key_name', 256), ('key_value', 512)) AS r (column_name, length)
+    LOOP
+        IF EXISTS (
+            SELECT 1 FROM information_schema.columns c
+            WHERE c.table_schema = 'public' AND c.table_name = 'htable'
+                AND c.column_name = required.column_name
+                AND c.character_maximum_length < required.length
+        ) THEN
+            EXECUTE format('ALTER TABLE public.htable ALTER COLUMN %I TYPE character varying(%s)',
+                required.column_name, required.length);
+        END IF;
+    END LOOP;
+END
+$$;
 SQL
