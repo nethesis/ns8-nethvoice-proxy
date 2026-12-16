@@ -2,5 +2,15 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>NethServer/.github:ns8-automerge"
+  ],
+  "packageRules": [
+    {
+      "description": "The module UI is Vue 2: vue-i18n 9 and later need Vue 3, so its majors need approval (security updates too). This repository has no Dependency Dashboard, so they stay hidden until the UI moves to Vue 3",
+      "matchFileNames": ["ui/**"],
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["vue-i18n"],
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    }
   ]
 }
