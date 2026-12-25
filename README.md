@@ -387,6 +387,40 @@ Kamailio® (successor of former OpenSER and SER) is an Open Source SIP Server
 released under GPLv2+, able to handle thousands of call setups per second.
 Website: [kamailio](https://www.kamailio.org/w/)
 
+#### Kamailio 6.0 upgrade
+
+The module runs Kamailio 6.0 on Debian 13 (trixie), with OpenSSL 3.5. Older
+releases ran Kamailio 5.8 on Ubuntu 20.04.
+
+The Dockerfile pins the exact Kamailio package version, so every build
+installs the same release. The Kamailio repository keeps only the newest
+release: when upstream publishes a new one, the build fails until
+`KAMAILIO_VERSION` in `modules/kamailio/Dockerfile` is bumped to it.
+
+The only database change required by Kamailio 6.0 is the `htable` table:
+`key_name` grows from 64 to 256 characters and `key_value` from 128 to 512.
+New installations create the table with the new sizes. On existing
+installations the `update-module.d/30migrate_kamailio_60_schema` step widens
+the columns during the module update. Data is preserved and the step can run
+again without changes.
+
+If the step fails, for example because PostgreSQL is not ready, the module
+update still completes and Kamailio 6.0 starts with the old column sizes. The
+module log reports `Kamailio 6.0 schema migration failed`: update the module
+again to retry the step.
+
+To downgrade to Kamailio 5.8, update the instance to a release that ships it,
+such as 1.8.1:
+
+    api-cli run update-module --data '{"module_url":"ghcr.io/nethesis/nethvoice-proxy:1.8.1","instances":["nethvoice-proxy1"],"force":true}'
+
+The downgrade reverts the whole module to that release, not only Kamailio:
+features and fixes added later are lost too.
+
+Kamailio 5.8 runs with the widened `htable` columns, so the schema does not need
+to be reverted. The module keeps `htable` data in memory only, so the column
+sizes have no effect on routing.
+
 ### Postgres
 
 PostgreSQL is a powerful, open source object-relational database system with over
